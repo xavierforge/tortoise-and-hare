@@ -74,18 +74,30 @@ impl Pacing {
     }
 }
 
+/// Wall-clock style: `mm:ss`, switching to `h:mm:ss` once an hour is reached.
 pub fn fmt_clock(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as u64;
-    format!("{:02}:{:02}", s / 60, s % 60)
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
 }
 
-pub fn fmt_signed(seconds: f64) -> String {
-    let s = seconds.round() as i64;
-    if s >= 0 {
-        format!("+{s}s")
-    } else {
+/// Duration style: plain seconds under a minute (`42s`), `m:ss` from one minute on.
+pub fn fmt_span(seconds: f64) -> String {
+    let s = seconds.abs().round() as u64;
+    if s < 60 {
         format!("{s}s")
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
     }
+}
+
+/// `fmt_span` with an explicit sign, for ahead/behind deltas.
+pub fn fmt_signed(seconds: f64) -> String {
+    let sign = if seconds.round() >= 0.0 { "+" } else { "-" };
+    format!("{sign}{}", fmt_span(seconds))
 }
 
 pub struct App {
@@ -240,7 +252,7 @@ fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(Str
     };
     let (verdict_text, verdict_color) = match p.verdict {
         Verdict::Ahead(s) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
-        Verdict::OnTime(s) => (format!("準時 · 本頁剩 {}", fmt_clock(s)), palette::ONTIME),
+        Verdict::OnTime(s) => (format!("準時 · 本頁剩 {}", fmt_span(s)), palette::ONTIME),
         Verdict::Behind(s) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
     };
     painter.text(
@@ -427,8 +439,14 @@ mod tests {
         assert_eq!(fmt_clock(0.0), "00:00");
         assert_eq!(fmt_clock(2400.0), "40:00");
         assert_eq!(fmt_clock(-5.0), "00:00");
+        assert_eq!(fmt_clock(3725.0), "1:02:05");
+        assert_eq!(fmt_span(59.4), "59s");
+        assert_eq!(fmt_span(60.0), "1:00");
+        assert_eq!(fmt_span(754.0), "12:34");
         assert_eq!(fmt_signed(12.4), "+12s");
         assert_eq!(fmt_signed(-12.6), "-13s");
+        assert_eq!(fmt_signed(95.0), "+1:35");
+        assert_eq!(fmt_signed(-3600.0), "-60:00");
     }
 }
 
