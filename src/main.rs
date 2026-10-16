@@ -44,6 +44,12 @@ struct Cli {
     #[arg(long, value_enum)]
     on_resume: Option<ResumePolicy>,
 
+    /// Start the clock as if slides before this one were already delivered on
+    /// time: the tortoise begins at this slide's planned start. Use it when
+    /// rehearsing from the middle of the deck (1-based slide number).
+    #[arg(long, value_name = "N")]
+    start_slide: Option<usize>,
+
     /// Print the attached displays and exit.
     #[arg(long)]
     list_screens: bool,
@@ -68,18 +74,30 @@ fn main() -> Result<()> {
     if let Some(policy) = cli.on_resume {
         schedule.on_resume = policy;
     }
+    let offset = match cli.start_slide {
+        None => Duration::ZERO,
+        Some(n) if n >= 1 && n <= schedule.slide_count() => {
+            Duration::from_secs_f64(schedule.start_of(n - 1))
+        }
+        Some(n) => bail!(
+            "--start-slide {n} is out of range (schedule has {} slides)",
+            schedule.slide_count()
+        ),
+    };
     eprintln!(
-        "{} slides, {} total, on_resume = {:?}",
+        "{} slides, {} total, on_resume = {:?}, clock starts at {} (slide {})",
         schedule.slide_count(),
         ui::fmt_clock(schedule.total),
-        schedule.on_resume
+        schedule.on_resume,
+        ui::fmt_clock(offset.as_secs_f64()),
+        cli.start_slide.unwrap_or(1)
     );
 
-    run(cli, schedule)
+    run(cli, schedule, offset)
 }
 
 #[cfg(target_os = "macos")]
-fn run(cli: Cli, schedule: Schedule) -> Result<()> {
+fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
     use objc2::MainThreadMarker;
 
     let mtm = MainThreadMarker::new().context("must start on the main thread")?;
@@ -98,7 +116,7 @@ fn run(cli: Cli, schedule: Schedule) -> Result<()> {
         );
     };
     let height = cli.height;
-    let timer = Timer::new(schedule.on_resume);
+    let timer = Timer::new(schedule.on_resume).with_offset(offset);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -133,6 +151,6 @@ fn run(cli: Cli, schedule: Schedule) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run(_cli: Cli, _schedule: Schedule) -> Result<()> {
+fn run(_cli: Cli, _schedule: Schedule, _offset: Duration) -> Result<()> {
     bail!("this tool drives Keynote and only runs on macOS")
 }

@@ -20,6 +20,8 @@ pub enum Phase {
 #[derive(Debug, Clone)]
 pub struct Timer {
     policy: ResumePolicy,
+    /// Planned time the clock starts from (non-zero when starting mid-talk).
+    offset: Duration,
     /// Elapsed time accumulated in previous running stretches.
     banked: Duration,
     /// Start of the current running stretch, if running.
@@ -33,11 +35,21 @@ impl Timer {
     pub fn new(policy: ResumePolicy) -> Self {
         Self {
             policy,
+            offset: Duration::ZERO,
             banked: Duration::ZERO,
             running_since: None,
             started: false,
             last_playing: false,
         }
+    }
+
+    /// Start the clock at `offset` into the planned timeline instead of zero,
+    /// e.g. the planned start of the slide you resume rehearsing from.
+    /// A `Reset` resume also returns to this offset.
+    pub fn with_offset(mut self, offset: Duration) -> Self {
+        self.offset = offset;
+        self.banked = offset;
+        self
     }
 
     pub fn phase(&self) -> Phase {
@@ -59,7 +71,7 @@ impl Timer {
         self.last_playing = playing;
         if playing {
             if self.started && self.policy == ResumePolicy::Reset {
-                self.banked = Duration::ZERO;
+                self.banked = self.offset;
             }
             self.started = true;
             self.running_since = Some(now);
@@ -128,6 +140,25 @@ mod tests {
         assert_eq!(
             t.elapsed(now + Duration::from_secs(63)),
             Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn offset_shifts_the_clock_and_survives_reset() {
+        let now = t0();
+        let mut t = Timer::new(ResumePolicy::Reset).with_offset(Duration::from_secs(600));
+        assert_eq!(t.phase(), Phase::Idle);
+        assert_eq!(t.elapsed(now), Duration::from_secs(600));
+        t.observe(true, now);
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(5)),
+            Duration::from_secs(605)
+        );
+        t.observe(false, now + Duration::from_secs(10));
+        t.observe(true, now + Duration::from_secs(20));
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(23)),
+            Duration::from_secs(603)
         );
     }
 

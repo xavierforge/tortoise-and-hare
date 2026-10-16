@@ -39,7 +39,9 @@ cargo run --release -- --check                         # one Keynote query, then
 ```
 
 Flags: `--height <points>` (default 72), `--poll-ms <ms>` (default 500),
-`--on-resume continue|reset` overrides the file.
+`--on-resume continue|reset` overrides the file, `--start-slide N` starts the
+clock at slide N's planned start (for rehearsing from the middle of the deck;
+start the Keynote slideshow from that same slide).
 
 The timer starts the moment Keynote begins playing, pauses when the slideshow
 is exited, and either continues or resets on the next play depending on
