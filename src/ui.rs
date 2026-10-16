@@ -29,7 +29,13 @@ pub struct Pacing {
     pub hare_start: f64,
     pub hare_end: f64,
     pub verdict: Verdict,
+    /// Seconds left on the current slide when inside the final stretch
+    /// (`COUNTDOWN_SECS`) while playing; drives the flashing reminder.
+    pub countdown: Option<f64>,
 }
+
+/// How many seconds before a slide's planned end the reminder starts flashing.
+pub const COUNTDOWN_SECS: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
@@ -59,8 +65,16 @@ impl Pacing {
         } else {
             Verdict::Behind(elapsed - end)
         };
+        let phase = timer.phase();
+        let countdown = match verdict {
+            Verdict::OnTime(left) if phase == Phase::Running && left <= COUNTDOWN_SECS => {
+                Some(left)
+            }
+            _ => None,
+        };
         Self {
-            phase: timer.phase(),
+            phase,
+            countdown,
             elapsed,
             total: schedule.total,
             slide_idx,
@@ -182,6 +196,8 @@ mod palette {
     pub const ONTIME: Color32 = Color32::from_rgb(110, 170, 255);
     pub const BEHIND: Color32 = Color32::from_rgb(240, 90, 90);
     pub const WARN: Color32 = Color32::from_rgb(240, 180, 60);
+    /// Translucent amber wash over the whole bar on the "on" half of a blink.
+    pub const FLASH: Color32 = Color32::from_rgba_premultiplied(90, 60, 10, 90);
     pub const TORTOISE: Color32 = Color32::from_rgb(120, 190, 110);
     pub const HARE: Color32 = Color32::from_rgb(240, 200, 140);
 }
@@ -206,8 +222,13 @@ impl eframe::App for App {
 
 fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(String, Color32)>) {
     let full = ui.max_rect();
+    // Two flashes per second during the final countdown.
+    let blink_on = p.countdown.is_some() && (ui.input(|i| i.time) * 2.0).fract() < 0.5;
     let painter = ui.painter();
     painter.rect_filled(full, CornerRadius::ZERO, palette::BACKDROP);
+    if blink_on {
+        painter.rect_filled(full, CornerRadius::ZERO, palette::FLASH);
+    }
 
     let h = full.height();
     let margin = (h * 0.25).clamp(12.0, 40.0);
@@ -250,21 +271,27 @@ fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(Str
         Some(n) => format!("第 {n} / {} 頁", schedule.slide_count()),
         None => format!("— / {} 頁", schedule.slide_count()),
     };
-    let (verdict_text, verdict_color) = match p.verdict {
-        Verdict::Ahead(s) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
-        Verdict::OnTime(s) => (format!("準時 · 本頁剩 {}", fmt_span(s)), palette::ONTIME),
-        Verdict::Behind(s) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
+    let (verdict_text, verdict_color) = match (p.verdict, p.countdown) {
+        (_, Some(left)) => (format!("換頁倒數 {}", fmt_span(left.ceil())), palette::WARN),
+        (Verdict::Ahead(s), _) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
+        (Verdict::OnTime(s), _) => (format!("準時 · 本頁剩 {}", fmt_span(s)), palette::ONTIME),
+        (Verdict::Behind(s), _) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
+    };
+    let verdict_text_color = match (p.phase, blink_on) {
+        (Phase::Idle, _) => palette::MUTED,
+        (_, true) => palette::TEXT,
+        _ => verdict_color,
     };
     painter.text(
         pos2(full.right() - margin, full.center().y - h * 0.08),
         Align2::RIGHT_BOTTOM,
         verdict_text,
-        font_big,
-        if p.phase == Phase::Idle {
-            palette::MUTED
+        if p.countdown.is_some() {
+            FontId::proportional(font_big.size * 1.15)
         } else {
-            verdict_color
+            font_big
         },
+        verdict_text_color,
     );
     painter.text(
         pos2(full.right() - margin, full.center().y + h * 0.08),
@@ -298,7 +325,15 @@ fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(Str
             track.bottom() + 2.0,
         ),
     );
-    painter.rect_filled(win, track_h / 2.0, palette::WINDOW);
+    painter.rect_filled(
+        win,
+        track_h / 2.0,
+        if blink_on {
+            palette::WARN
+        } else {
+            palette::WINDOW
+        },
+    );
 
     // Slide boundaries as faint ticks.
     for i in 1..schedule.slide_count() {
@@ -422,6 +457,31 @@ mod tests {
         let (timer, now) = running_for(60);
         let p = Pacing::compute(&s, &timer, Some(2), now);
         assert_eq!(p.verdict, Verdict::OnTime(60.0));
+        assert_eq!(p.countdown, None);
+    }
+
+    #[test]
+    fn countdown_starts_in_final_ten_seconds() {
+        let s = sched();
+        let (timer, now) = running_for(112);
+        let p = Pacing::compute(&s, &timer, Some(2), now);
+        assert_eq!(p.verdict, Verdict::OnTime(8.0));
+        assert_eq!(p.countdown, Some(8.0));
+        // Past the end it is "behind", not a countdown.
+        let (timer, now) = running_for(121);
+        assert_eq!(Pacing::compute(&s, &timer, Some(2), now).countdown, None);
+    }
+
+    #[test]
+    fn countdown_needs_playback() {
+        let s = sched();
+        let t0 = Instant::now();
+        let mut timer = Timer::new(ResumePolicy::Continue);
+        timer.observe(true, t0);
+        timer.observe(false, t0 + Duration::from_secs(115));
+        let p = Pacing::compute(&s, &timer, Some(2), t0 + Duration::from_secs(300));
+        assert_eq!(p.phase, Phase::Paused);
+        assert_eq!(p.countdown, None);
     }
 
     #[test]
