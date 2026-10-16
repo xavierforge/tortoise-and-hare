@@ -121,7 +121,12 @@ pub struct App {
     last_snapshot: Option<Snapshot>,
     /// Last slide number Keynote reported while a document was open.
     last_slide: Option<usize>,
+    /// The colour legend stays visible until this instant.
+    legend_until: Instant,
 }
+
+/// How long the legend shows after launch and after playback starts.
+const LEGEND_SECS: u64 = 5;
 
 impl App {
     pub fn new(schedule: Schedule, timer: Timer, poller: Poller) -> Self {
@@ -131,6 +136,7 @@ impl App {
             poller,
             last_snapshot: None,
             last_slide: None,
+            legend_until: Instant::now() + Duration::from_secs(LEGEND_SECS),
         }
     }
 
@@ -155,6 +161,9 @@ impl App {
                         "[{}] {before:?} -> {after:?}",
                         fmt_clock(self.timer.elapsed(now).as_secs_f64())
                     );
+                    if after == Phase::Running {
+                        self.legend_until = now + Duration::from_secs(LEGEND_SECS);
+                    }
                 }
             }
             self.last_snapshot = Some(snap);
@@ -213,14 +222,21 @@ impl eframe::App for App {
         let pacing = Pacing::compute(&self.schedule, &self.timer, self.last_slide, now);
         let status = self.status_line();
 
-        draw(ui, &self.schedule, &pacing, status.as_ref());
+        let show_legend = now < self.legend_until;
+        draw(ui, &self.schedule, &pacing, status.as_ref(), show_legend);
 
         // Smooth tortoise motion; the poller also wakes us on each new snapshot.
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
 
-fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(String, Color32)>) {
+fn draw(
+    ui: &mut egui::Ui,
+    schedule: &Schedule,
+    p: &Pacing,
+    status: Option<&(String, Color32)>,
+    show_legend: bool,
+) {
     let full = ui.max_rect();
     // Two flashes per second during the final countdown.
     let blink_on = p.countdown.is_some() && (ui.input(|i| i.time) * 2.0).fract() < 0.5;
@@ -274,7 +290,7 @@ fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(Str
     let (verdict_text, verdict_color) = match (p.verdict, p.countdown) {
         (_, Some(left)) => (format!("換頁倒數 {}", fmt_span(left.ceil())), palette::WARN),
         (Verdict::Ahead(s), _) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
-        (Verdict::OnTime(s), _) => (format!("準時 · 本頁剩 {}", fmt_span(s)), palette::ONTIME),
+        (Verdict::OnTime(s), _) => (format!("本頁剩 {}", fmt_span(s)), palette::ONTIME),
         (Verdict::Behind(s), _) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
     };
     let verdict_text_color = match (p.phase, blink_on) {
@@ -365,7 +381,8 @@ fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(Str
         palette::TORTOISE,
     );
 
-    // Bottom line: a warning if there is one, otherwise the colour legend.
+    // Bottom line: a warning if there is one, otherwise the colour legend
+    // for the first few seconds.
     let foot = FontId::proportional(font_small.size * 0.8);
     match status {
         Some((text, color)) => {
@@ -377,7 +394,10 @@ fn draw(ui: &mut egui::Ui, schedule: &Schedule, p: &Pacing, status: Option<&(Str
                 *color,
             );
         }
-        None => draw_legend(painter, pos2(full.center().x, full.bottom() - 2.0), foot),
+        None if show_legend => {
+            draw_legend(painter, pos2(full.center().x, full.bottom() - 2.0), foot)
+        }
+        None => {}
     }
 }
 
