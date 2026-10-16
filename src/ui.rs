@@ -123,6 +123,22 @@ pub struct App {
     last_slide: Option<usize>,
     /// The colour legend stays visible until this instant.
     legend_until: Instant,
+    /// When the current slide's countdown began, so the flash can run its
+    /// three blinks and then stop.
+    flash_started: Option<Instant>,
+}
+
+/// Number of blinks when a slide enters its final seconds.
+const FLASH_BLINKS: u32 = 3;
+/// One blink is this long on, then this long off.
+const FLASH_HALF_PERIOD: Duration = Duration::from_millis(300);
+
+/// Whether the flash is on its bright half, `since` after the countdown began.
+/// Returns false once the configured number of blinks has run.
+pub fn blink_on(since: Duration) -> bool {
+    let half = FLASH_HALF_PERIOD.as_secs_f64();
+    let halves = (since.as_secs_f64() / half).floor() as u32;
+    halves < FLASH_BLINKS * 2 && halves.is_multiple_of(2)
 }
 
 /// How long the legend shows after launch and after playback starts.
@@ -137,6 +153,7 @@ impl App {
             last_snapshot: None,
             last_slide: None,
             legend_until: Instant::now() + Duration::from_secs(LEGEND_SECS),
+            flash_started: None,
         }
     }
 
@@ -223,7 +240,22 @@ impl eframe::App for App {
         let status = self.status_line();
 
         let show_legend = now < self.legend_until;
-        draw(ui, &self.schedule, &pacing, status.as_ref(), show_legend);
+        self.flash_started = match (pacing.countdown, self.flash_started) {
+            (None, _) => None,
+            (Some(_), None) => Some(now),
+            (Some(_), started) => started,
+        };
+        let blink = self
+            .flash_started
+            .is_some_and(|t| blink_on(now.saturating_duration_since(t)));
+        draw(
+            ui,
+            &self.schedule,
+            &pacing,
+            status.as_ref(),
+            show_legend,
+            blink,
+        );
 
         // Smooth tortoise motion; the poller also wakes us on each new snapshot.
         ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -236,10 +268,9 @@ fn draw(
     p: &Pacing,
     status: Option<&(String, Color32)>,
     show_legend: bool,
+    blink_on: bool,
 ) {
     let full = ui.max_rect();
-    // Two flashes per second during the final countdown.
-    let blink_on = p.countdown.is_some() && (ui.input(|i| i.time) * 2.0).fract() < 0.5;
     let painter = ui.painter();
     painter.rect_filled(full, CornerRadius::ZERO, palette::BACKDROP);
     if blink_on {
@@ -490,6 +521,19 @@ mod tests {
         // Past the end it is "behind", not a countdown.
         let (timer, now) = running_for(121);
         assert_eq!(Pacing::compute(&s, &timer, Some(2), now).countdown, None);
+    }
+
+    #[test]
+    fn flash_runs_three_blinks_then_stops() {
+        let half = FLASH_HALF_PERIOD;
+        assert!(blink_on(Duration::ZERO));
+        assert!(!blink_on(half));
+        assert!(blink_on(half * 2));
+        assert!(!blink_on(half * 3));
+        assert!(blink_on(half * 4));
+        assert!(!blink_on(half * 5));
+        assert!(!blink_on(half * 6));
+        assert!(!blink_on(half * 60));
     }
 
     #[test]
