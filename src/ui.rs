@@ -281,7 +281,7 @@ fn draw(
     let margin = (h * 0.25).clamp(12.0, 40.0);
     let font_big = FontId::proportional((h * 0.34).clamp(14.0, 40.0));
     let font_small = FontId::proportional((h * 0.22).clamp(11.0, 24.0));
-    let emoji_size = (h * 0.42).clamp(16.0, 48.0);
+    let emoji_size = (h * 0.30).clamp(14.0, 36.0);
 
     // Left block: elapsed / total and state.
     let left_w = (h * 2.6).clamp(120.0, 260.0);
@@ -398,14 +398,14 @@ fn draw(
     // Runners: hare above the track at the slide's planned start, tortoise below at the clock.
     let emoji = FontId::proportional(emoji_size);
     painter.text(
-        pos2(x_at(p.hare_start), track.top() - 4.0),
+        pos2(x_at(p.hare_start), track.top() - 2.0),
         Align2::CENTER_BOTTOM,
         "🐇",
         emoji.clone(),
         palette::HARE,
     );
     painter.text(
-        pos2(x_at(p.tortoise), track.bottom() + 4.0),
+        pos2(x_at(p.tortoise), track.bottom() + 2.0),
         Align2::CENTER_TOP,
         "🐢",
         emoji,
