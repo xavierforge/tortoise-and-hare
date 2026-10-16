@@ -1,0 +1,30 @@
+# Tortoise & Hare schedule
+#
+# One entry per Keynote slide, in order. Each value is the number of
+# seconds you plan to spend on that slide. The program sums them into
+# the total talk length and derives each slide's planned start/end.
+#
+# Tune these right before you go on stage; the file is read at startup.
+
+title = "Demo talk"
+
+# What to do when playback stops and restarts (e.g. you exit the
+# slideshow by accident and re-enter it):
+#   "continue" - keep the elapsed time and carry on (default)
+#   "reset"    - start the clock from zero again
+on_resume = "continue"
+
+slides = [
+  30,   # 1  title
+  90,   # 2  agenda
+  120,  # 3
+  120,  # 4
+  180,  # 5
+  120,  # 6
+  150,  # 7
+  120,  # 8
+  180,  # 9
+  90,   # 10
+  120,  # 11
+  60,   # 12 wrap-up
+]
