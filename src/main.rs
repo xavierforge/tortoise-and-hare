@@ -16,9 +16,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
-use crate::config::{ResumePolicy, Schedule};
+use crate::config::{ResumePolicy, Schedule, StartPolicy};
 use crate::keynote::Poller;
-use crate::timer::Timer;
+use crate::timer::{StartGate, Timer};
 
 #[derive(Parser, Debug)]
 #[command(name = "tortoise-and-hare", version, about)]
@@ -43,6 +43,12 @@ struct Cli {
     /// Override the schedule's on_resume policy.
     #[arg(long, value_enum)]
     on_resume: Option<ResumePolicy>,
+
+    /// Override the schedule's start_on policy: `advance` holds the clock on
+    /// the slide the show starts on until you move to another slide, `play`
+    /// starts it as soon as the slideshow plays.
+    #[arg(long, value_enum)]
+    start_on: Option<StartPolicy>,
 
     /// Start the clock as if slides before this one were already delivered on
     /// time: the tortoise begins at this slide's planned start. Use it when
@@ -74,6 +80,9 @@ fn main() -> Result<()> {
     if let Some(policy) = cli.on_resume {
         schedule.on_resume = policy;
     }
+    if let Some(policy) = cli.start_on {
+        schedule.start_on = policy;
+    }
     let offset = match cli.start_slide {
         None => Duration::ZERO,
         Some(n) if n >= 1 && n <= schedule.slide_count() => {
@@ -84,13 +93,24 @@ fn main() -> Result<()> {
             schedule.slide_count()
         ),
     };
+    let first_slide = cli.start_slide.unwrap_or(1);
+    // The waiting slide's planned time is not counted, so the tortoise and the
+    // hare both sit at its planned start when the clock opens on the advance.
+    // Zeroing slide N leaves slide N's own start (the offset) unchanged.
+    let wait_note = match schedule.start_on {
+        StartPolicy::Advance => {
+            schedule.zero_slide(first_slide - 1)?;
+            format!(", slide {first_slide} not timed (waiting slide)")
+        }
+        StartPolicy::Play => String::new(),
+    };
     eprintln!(
-        "{} slides, {} total, on_resume = {:?}, clock starts at {} (slide {})",
+        "{} slides, {} total, on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide})",
         schedule.slide_count(),
         ui::fmt_clock(schedule.total),
         schedule.on_resume,
+        schedule.start_on,
         ui::fmt_clock(offset.as_secs_f64()),
-        cli.start_slide.unwrap_or(1)
     );
 
     run(cli, schedule, offset)
@@ -117,6 +137,7 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
     };
     let height = cli.height;
     let timer = Timer::new(schedule.on_resume).with_offset(offset);
+    let gate = StartGate::new(schedule.start_on, schedule.on_resume);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -144,7 +165,7 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
 
             let ctx = cc.egui_ctx.clone();
             let poller = Poller::spawn(poll, move || ctx.request_repaint());
-            Ok(Box::new(ui::App::new(schedule, timer, poller)))
+            Ok(Box::new(ui::App::new(schedule, timer, gate, poller)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))

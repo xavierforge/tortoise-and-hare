@@ -23,6 +23,7 @@ snaps it to the right place immediately.
 ```toml
 title = "Demo talk"
 on_resume = "continue"   # or "reset"
+start_on = "advance"     # or "play"
 slides = [30, 90, 120, 120, 180]   # seconds per slide, in order
 ```
 
@@ -39,13 +40,20 @@ cargo run --release -- --check                         # one Keynote query, then
 ```
 
 Flags: `--height <points>` (default 72), `--poll-ms <ms>` (default 500),
-`--on-resume continue|reset` overrides the file, `--start-slide N` starts the
-clock at slide N's planned start (for rehearsing from the middle of the deck;
-start the Keynote slideshow from that same slide).
+`--on-resume continue|reset` and `--start-on advance|play` override the file,
+`--start-slide N` starts the clock at slide N's planned start (for rehearsing
+from the middle of the deck; start the Keynote slideshow from that same slide).
 
-The timer starts the moment Keynote begins playing, pauses when the slideshow
-is exited, and either continues or resets on the next play depending on
-`on_resume`.
+By default (`start_on = "advance"`) the timer waits while you sit on the slide
+the slideshow started on, so you can enter play mode early; the bar shows
+"翻頁後開始計時" and the clock starts the first time you move to another slide.
+That waiting slide (slide 1, or slide N with `--start-slide N`) gets no planned
+time, so both runners line up when the clock starts. With `start_on = "play"`
+the timer starts the moment Keynote begins playing. Either way it pauses when
+the slideshow is exited, and either continues or resets on the next play
+depending on `on_resume` (a reset waits on the slide it restarts on again).
+If you speak over your cover slide, duplicate it: the first copy is the waiting
+slide, and you press next when you start talking.
 
 The first time you run it, macOS will ask to allow the program to control
 Keynote (Automation permission). Approve it, or the poller will report an error
@@ -74,7 +82,7 @@ in the bar's status line.
 | Blue text / fill | On time: the clock is inside the slide's window; shows seconds left |
 | Red text / fill | Behind: the clock is past the slide's planned end |
 | Yellow bottom line | Warning, e.g. slide count differs from the schedule |
-| Grey | Idle or Keynote not available |
+| Grey | Idle, waiting for the first slide change, or Keynote not available |
 
 ## License
 

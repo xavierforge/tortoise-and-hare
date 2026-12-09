@@ -11,7 +11,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Rect, Stroke, pos2};
 
 use crate::config::Schedule;
 use crate::keynote::{KeynoteStatus, Poller, Snapshot};
-use crate::timer::{Phase, Timer};
+use crate::timer::{Phase, StartGate, Timer};
 
 /// Everything the overlay needs to draw one frame, computed from the latest
 /// poll plus the clock. Kept separate from egui so it can be unit tested.
@@ -117,6 +117,7 @@ pub fn fmt_signed(seconds: f64) -> String {
 pub struct App {
     schedule: Schedule,
     timer: Timer,
+    gate: StartGate,
     poller: Poller,
     last_snapshot: Option<Snapshot>,
     /// Last slide number Keynote reported while a document was open.
@@ -145,10 +146,11 @@ pub fn blink_on(since: Duration) -> bool {
 const LEGEND_SECS: u64 = 5;
 
 impl App {
-    pub fn new(schedule: Schedule, timer: Timer, poller: Poller) -> Self {
+    pub fn new(schedule: Schedule, timer: Timer, gate: StartGate, poller: Poller) -> Self {
         Self {
             schedule,
             timer,
+            gate,
             poller,
             last_snapshot: None,
             last_slide: None,
@@ -160,7 +162,11 @@ impl App {
     fn ingest(&mut self, now: Instant) {
         if let Some(snap) = self.poller.latest() {
             if let Ok(status) = &snap.status {
-                let playing = matches!(status, KeynoteStatus::Document { playing: true, .. });
+                let (playing, slide) = match status {
+                    KeynoteStatus::Document { playing, slide, .. } => (*playing, *slide),
+                    _ => (false, 0),
+                };
+                let running = self.gate.observe(playing, slide);
                 if let KeynoteStatus::Document { slide, .. } = status
                     && self.last_slide != Some(*slide)
                 {
@@ -171,7 +177,7 @@ impl App {
                     );
                 }
                 let before = self.timer.phase();
-                self.timer.observe(playing, now);
+                self.timer.observe(running, now);
                 let after = self.timer.phase();
                 if before != after {
                     eprintln!(
@@ -206,6 +212,7 @@ impl App {
                     palette::WARN,
                 ))
             }
+            Ok(_) if self.gate.waiting() => Some(("翻頁後開始計時".into(), palette::MUTED)),
             Ok(_) => None,
         }
     }
@@ -586,8 +593,7 @@ mod font_tests {
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        let text =
-            "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置🐢🐇●";
+        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計🐢🐇●";
         let font = egui::FontId::proportional(20.0);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.fonts_mut(|f| {

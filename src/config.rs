@@ -16,12 +16,26 @@ pub enum ResumePolicy {
     Reset,
 }
 
+/// Policy for when the clock starts once Keynote is playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum StartPolicy {
+    /// Hold the clock on the slide the show starts on; start it on the first
+    /// slide change.
+    #[default]
+    Advance,
+    /// Start the clock as soon as the slideshow starts playing.
+    Play,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawConfig {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     on_resume: Option<ResumePolicy>,
+    #[serde(default)]
+    start_on: Option<StartPolicy>,
     slides: Vec<f64>,
 }
 
@@ -30,6 +44,7 @@ struct RawConfig {
 pub struct Schedule {
     pub title: Option<String>,
     pub on_resume: ResumePolicy,
+    pub start_on: StartPolicy,
     /// Planned seconds for each slide (index 0 == slide 1).
     pub durations: Vec<f64>,
     /// `starts[i]` is the planned second at which slide `i + 1` begins.
@@ -42,13 +57,18 @@ impl Schedule {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading schedule {}", path.display()))?;
-        let raw: RawConfig = toml::from_str(&text)
-            .with_context(|| format!("parsing schedule {}", path.display()))?;
-        Self::from_durations(
+        Self::from_toml(&text).with_context(|| format!("parsing schedule {}", path.display()))
+    }
+
+    fn from_toml(text: &str) -> Result<Self> {
+        let raw: RawConfig = toml::from_str(text)?;
+        let mut schedule = Self::from_durations(
             raw.durations_checked()?,
             raw.title,
             raw.on_resume.unwrap_or_default(),
-        )
+        )?;
+        schedule.start_on = raw.start_on.unwrap_or_default();
+        Ok(schedule)
     }
 
     pub fn from_durations(
@@ -71,10 +91,32 @@ impl Schedule {
         Ok(Self {
             title,
             on_resume,
+            start_on: StartPolicy::default(),
             durations,
             starts,
             total: acc,
         })
+    }
+
+    /// Stop counting planned time for the slide at 0-based `idx`, e.g. the
+    /// cover slide the speaker waits on before starting. Later slides move
+    /// earlier by its duration; its own start (and earlier starts) stay put.
+    pub fn zero_slide(&mut self, idx: usize) -> Result<()> {
+        let mut durations = self.durations.clone();
+        durations[idx] = 0.0;
+        if durations.iter().sum::<f64>() <= 0.0 {
+            bail!(
+                "slide {} holds all the planned time; with start_on = \"advance\" it is \
+                 the uncounted waiting slide, leaving nothing to time (use --start-on play)",
+                idx + 1
+            );
+        }
+        let rebuilt = Self::from_durations(durations, self.title.clone(), self.on_resume)?;
+        *self = Self {
+            start_on: self.start_on,
+            ..rebuilt
+        };
+        Ok(())
     }
 
     pub fn slide_count(&self) -> usize {
@@ -183,5 +225,50 @@ mod tests {
         assert_eq!(s.total, 120.5);
         assert_eq!(s.on_resume, ResumePolicy::Reset);
         assert_eq!(s.title.as_deref(), Some("Demo talk"));
+    }
+
+    #[test]
+    fn start_on_defaults_to_advance_and_parses_play() {
+        let s = Schedule::from_toml("slides = [10, 20]").unwrap();
+        assert_eq!(s.start_on, StartPolicy::Advance);
+        let s = Schedule::from_toml("start_on = \"play\"\nslides = [10, 20]").unwrap();
+        assert_eq!(s.start_on, StartPolicy::Play);
+        let s = Schedule::from_toml("start_on = \"advance\"\nslides = [10, 20]").unwrap();
+        assert_eq!(s.start_on, StartPolicy::Advance);
+        assert!(Schedule::from_toml("start_on = \"later\"\nslides = [10]").is_err());
+    }
+
+    #[test]
+    fn zeroing_the_cover_shifts_later_slides() {
+        let mut s = sched();
+        s.start_on = StartPolicy::Play;
+        s.zero_slide(0).unwrap();
+        assert_eq!(s.durations, vec![0.0, 90.0, 120.0]);
+        assert_eq!(s.total, 210.0);
+        assert_eq!(s.start_of(0), 0.0);
+        assert_eq!(s.end_of(0), 0.0);
+        assert_eq!(s.start_of(1), 0.0);
+        assert_eq!(s.start_of(2), 90.0);
+        assert_eq!(s.on_resume, ResumePolicy::Continue);
+        assert_eq!(s.start_on, StartPolicy::Play);
+    }
+
+    #[test]
+    fn zeroing_a_start_slide_keeps_its_start() {
+        let mut s = sched();
+        let before = s.start_of(1);
+        s.zero_slide(1).unwrap();
+        assert_eq!(s.start_of(1), before);
+        assert_eq!(s.end_of(1), before);
+        assert_eq!(s.start_of(2), 30.0);
+        assert_eq!(s.total, 150.0);
+    }
+
+    #[test]
+    fn zeroing_the_only_timed_slide_is_an_error() {
+        let mut s =
+            Schedule::from_durations(vec![0.0, 60.0], None, ResumePolicy::Continue).unwrap();
+        assert!(s.zero_slide(1).is_err());
+        assert_eq!(s.total, 60.0);
     }
 }

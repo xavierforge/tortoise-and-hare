@@ -1,11 +1,12 @@
-//! Timer state machine driven purely by Keynote's `playing` flag.
+//! Timer state machine driven purely by Keynote's `playing` flag, plus the
+//! start gate that decides when that flag first counts.
 //!
 //! No wall-clock reads happen inside; the caller passes `Instant`s so the
 //! transitions can be unit tested deterministically.
 
 use std::time::{Duration, Instant};
 
-use crate::config::ResumePolicy;
+use crate::config::{ResumePolicy, StartPolicy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -85,6 +86,68 @@ impl Timer {
             Some(since) => self.banked + now.saturating_duration_since(since),
             None => self.banked,
         }
+    }
+}
+
+/// Turns Keynote's (playing, slide) into the `playing` flag fed to
+/// [`Timer::observe`], holding the clock on the waiting slide under
+/// [`StartPolicy::Advance`].
+///
+/// The waiting slide is whatever slide the show is on when playback is first
+/// observed. The gate opens on the first different slide number while
+/// playing and then stays open, except that a new playback under
+/// [`ResumePolicy::Reset`] re-arms it.
+#[derive(Debug, Clone)]
+pub struct StartGate {
+    start: StartPolicy,
+    resume: ResumePolicy,
+    /// Slide the show is waiting on while armed and playing.
+    waiting_on: Option<usize>,
+    open: bool,
+    last_playing: bool,
+}
+
+impl StartGate {
+    pub fn new(start: StartPolicy, resume: ResumePolicy) -> Self {
+        Self {
+            start,
+            resume,
+            waiting_on: None,
+            open: false,
+            last_playing: false,
+        }
+    }
+
+    /// Feed the latest observation; returns whether the clock should run.
+    pub fn observe(&mut self, playing: bool, slide: usize) -> bool {
+        let rising = playing && !self.last_playing;
+        self.last_playing = playing;
+        if self.start == StartPolicy::Play {
+            return playing;
+        }
+        if !playing {
+            self.waiting_on = None;
+            return false;
+        }
+        if rising && self.open && self.resume == ResumePolicy::Reset {
+            self.open = false;
+        }
+        if !self.open {
+            match self.waiting_on {
+                None => self.waiting_on = Some(slide),
+                Some(w) if w != slide => {
+                    self.open = true;
+                    self.waiting_on = None;
+                }
+                Some(_) => {}
+            }
+        }
+        self.open
+    }
+
+    /// True while playing but still held on the waiting slide.
+    pub fn waiting(&self) -> bool {
+        self.waiting_on.is_some()
     }
 }
 
@@ -171,6 +234,96 @@ mod tests {
         assert_eq!(
             t.elapsed(now + Duration::from_secs(5)),
             Duration::from_secs(5)
+        );
+    }
+
+    fn gate(start: StartPolicy, resume: ResumePolicy) -> StartGate {
+        StartGate::new(start, resume)
+    }
+
+    #[test]
+    fn gate_holds_on_the_waiting_slide() {
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        assert!(!g.observe(false, 1));
+        assert!(!g.waiting());
+        assert!(!g.observe(true, 1));
+        assert!(g.waiting());
+        assert!(!g.observe(true, 1));
+        assert!(g.waiting());
+    }
+
+    #[test]
+    fn gate_opens_on_first_slide_change() {
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        g.observe(true, 1);
+        assert!(g.observe(true, 2));
+        assert!(!g.waiting());
+        // Going back to the waiting slide does not close it again.
+        assert!(g.observe(true, 1));
+    }
+
+    #[test]
+    fn gate_waits_on_whatever_slide_playback_starts_on() {
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        // The editor selection before playing does not count.
+        g.observe(false, 1);
+        assert!(!g.observe(true, 12));
+        assert!(!g.observe(true, 12));
+        assert!(g.observe(true, 13));
+    }
+
+    #[test]
+    fn play_policy_starts_immediately() {
+        let mut g = gate(StartPolicy::Play, ResumePolicy::Continue);
+        assert!(g.observe(true, 1));
+        assert!(!g.waiting());
+        assert!(!g.observe(false, 1));
+    }
+
+    #[test]
+    fn continue_resume_does_not_wait_again() {
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        g.observe(true, 1);
+        g.observe(true, 2);
+        assert!(!g.observe(false, 2));
+        assert!(g.observe(true, 5));
+        assert!(!g.waiting());
+    }
+
+    #[test]
+    fn reset_resume_rearms_on_the_new_slide() {
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Reset);
+        g.observe(true, 1);
+        assert!(g.observe(true, 2));
+        g.observe(false, 2);
+        assert!(!g.observe(true, 4));
+        assert!(g.waiting());
+        assert!(g.observe(true, 5));
+    }
+
+    #[test]
+    fn stopping_before_the_gate_opens_rearms_it() {
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        g.observe(true, 1);
+        g.observe(false, 1);
+        assert!(!g.waiting());
+        assert!(!g.observe(true, 3));
+        assert!(g.observe(true, 4));
+    }
+
+    #[test]
+    fn gate_drives_the_timer_from_the_advance() {
+        let now = t0();
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        let mut t = Timer::new(ResumePolicy::Continue);
+        t.observe(g.observe(true, 1), now);
+        t.observe(g.observe(true, 1), now + Duration::from_secs(120));
+        assert_eq!(t.phase(), Phase::Idle);
+        t.observe(g.observe(true, 2), now + Duration::from_secs(130));
+        assert_eq!(t.phase(), Phase::Running);
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(140)),
+            Duration::from_secs(10)
         );
     }
 }
