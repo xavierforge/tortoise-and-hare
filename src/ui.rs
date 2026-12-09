@@ -7,7 +7,9 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, Stroke, pos2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, ViewportCommand, pos2, vec2,
+};
 
 use crate::config::Schedule;
 use crate::keynote::{KeynoteStatus, Poller, Snapshot};
@@ -114,11 +116,85 @@ pub fn fmt_signed(seconds: f64) -> String {
     format!("{sign}{}", fmt_span(seconds))
 }
 
+/// What the bar needs from the platform window to offer its reset button
+/// while staying click-through everywhere else.
+pub trait Host {
+    /// Cursor position in window points, origin top-left (egui coordinates),
+    /// read even while the window ignores the mouse.
+    fn cursor(&self) -> Option<Pos2>;
+    /// If a click on the bar activated this app, hand activation back to
+    /// Keynote. Returns whether it had to.
+    fn return_focus(&self) -> bool;
+}
+
+/// Convert a global AppKit mouse location (points, origin bottom-left of the
+/// main screen, y up) into window coordinates (origin top-left, y down) for
+/// a window whose frame has bottom-left `(x, y)` and height `height`.
+/// Works on any screen, since AppKit frames share the global space.
+pub fn window_point(mouse: (f64, f64), frame: (f64, f64, f64)) -> Pos2 {
+    let (x, y, height) = frame;
+    pos2((mouse.0 - x) as f32, (y + height - mouse.1) as f32)
+}
+
+/// How long the reset button waits for its confirming second click.
+pub const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+
+/// Two-click confirmation: the first click arms, a second click within
+/// [`CONFIRM_WINDOW`] confirms, otherwise it disarms by itself.
+#[derive(Debug, Default)]
+pub struct Confirm {
+    armed_until: Option<Instant>,
+}
+
+impl Confirm {
+    /// Register a click at `now`; true when it confirms the action.
+    pub fn click(&mut self, now: Instant) -> bool {
+        if self.armed(now) {
+            self.armed_until = None;
+            true
+        } else {
+            self.armed_until = Some(now + CONFIRM_WINDOW);
+            false
+        }
+    }
+
+    pub fn armed(&self, now: Instant) -> bool {
+        self.armed_until.is_some_and(|until| now < until)
+    }
+
+    pub fn cancel(&mut self) {
+        self.armed_until = None;
+    }
+}
+
+/// The button's state for one frame, for drawing. Present whenever buttons
+/// are enabled, so its slot stays reserved while it is hidden.
+struct ResetButton {
+    rect: Rect,
+    /// Shown once the clock has started (running or paused).
+    visible: bool,
+    armed: bool,
+    hovered: bool,
+}
+
+/// After a press on the button, hand focus back once the mouse is released,
+/// or after this long if the release never reaches us.
+const FOCUS_RETURN_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub struct App {
     schedule: Schedule,
     timer: Timer,
     gate: StartGate,
     poller: Poller,
+    /// None with `--no-buttons`: fully click-through, no reset button.
+    host: Option<Box<dyn Host>>,
+    reset_confirm: Confirm,
+    /// Whether the window currently takes clicks (cursor over the button).
+    clickable: bool,
+    /// Set by a press on the button until focus has been handed back.
+    focus_return_due: Option<Instant>,
+    /// Latest (playing, slide) fed to the gate, re-applied after a reset.
+    last_observed: Option<(bool, usize)>,
     last_snapshot: Option<Snapshot>,
     /// Last slide number Keynote reported while a document was open.
     last_slide: Option<usize>,
@@ -146,12 +222,23 @@ pub fn blink_on(since: Duration) -> bool {
 const LEGEND_SECS: u64 = 5;
 
 impl App {
-    pub fn new(schedule: Schedule, timer: Timer, gate: StartGate, poller: Poller) -> Self {
+    pub fn new(
+        schedule: Schedule,
+        timer: Timer,
+        gate: StartGate,
+        poller: Poller,
+        host: Option<Box<dyn Host>>,
+    ) -> Self {
         Self {
             schedule,
             timer,
             gate,
             poller,
+            host,
+            reset_confirm: Confirm::default(),
+            clickable: false,
+            focus_return_due: None,
+            last_observed: None,
             last_snapshot: None,
             last_slide: None,
             legend_until: Instant::now() + Duration::from_secs(LEGEND_SECS),
@@ -166,7 +253,6 @@ impl App {
                     KeynoteStatus::Document { playing, slide, .. } => (*playing, *slide),
                     _ => (false, 0),
                 };
-                let running = self.gate.observe(playing, slide);
                 if let KeynoteStatus::Document { slide, .. } = status
                     && self.last_slide != Some(*slide)
                 {
@@ -176,21 +262,89 @@ impl App {
                         fmt_clock(self.timer.elapsed(now).as_secs_f64())
                     );
                 }
-                let before = self.timer.phase();
-                self.timer.observe(running, now);
-                let after = self.timer.phase();
-                if before != after {
-                    eprintln!(
-                        "[{}] {before:?} -> {after:?}",
-                        fmt_clock(self.timer.elapsed(now).as_secs_f64())
-                    );
-                    if after == Phase::Running {
-                        self.legend_until = now + Duration::from_secs(LEGEND_SECS);
-                    }
-                }
+                self.last_observed = Some((playing, slide));
+                self.apply(playing, slide, now);
             }
             self.last_snapshot = Some(snap);
         }
+    }
+
+    /// Feed one observation through the gate into the timer.
+    fn apply(&mut self, playing: bool, slide: usize, now: Instant) {
+        let running = self.gate.observe(playing, slide);
+        let before = self.timer.phase();
+        self.timer.observe(running, now);
+        let after = self.timer.phase();
+        if before != after {
+            eprintln!(
+                "[{}] {before:?} -> {after:?}",
+                fmt_clock(self.timer.elapsed(now).as_secs_f64())
+            );
+            if after == Phase::Running {
+                self.legend_until = now + Duration::from_secs(LEGEND_SECS);
+            }
+        }
+    }
+
+    /// Back to the configured offset with the gate re-armed; if Keynote is
+    /// still playing, this waits on the current slide again (or, under
+    /// `start_on = play`, restarts at once).
+    fn reset_clock(&mut self, now: Instant) {
+        eprintln!(
+            "[{}] reset by hand",
+            fmt_clock(self.timer.elapsed(now).as_secs_f64())
+        );
+        self.gate.reset();
+        self.timer.reset();
+        if let Some((playing, slide)) = self.last_observed {
+            self.apply(playing, slide, now);
+        }
+    }
+
+    /// Handle the reset button for this frame: decide whether the window
+    /// takes clicks, act on a press, and hand focus back after one.
+    fn reset_button(&mut self, ui: &egui::Ui, now: Instant) -> Option<ResetButton> {
+        let cursor = self.host.as_ref()?.cursor();
+        let rect = button_rect(ui.max_rect());
+        let visible = self.timer.phase() != Phase::Idle;
+        let hovered = visible && cursor.is_some_and(|p| rect.contains(p));
+        if hovered != self.clickable {
+            self.clickable = hovered;
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::MousePassthrough(!hovered));
+        }
+
+        let pressed = ui.input(|i| {
+            i.pointer.primary_pressed()
+                && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
+        });
+        if visible && pressed {
+            self.focus_return_due = Some(now + FOCUS_RETURN_TIMEOUT);
+            if self.reset_confirm.click(now) {
+                self.reset_clock(now);
+            }
+        }
+        if let Some(due) = self.focus_return_due {
+            let released = !ui.input(|i| i.pointer.any_down());
+            if released || now >= due {
+                self.focus_return_due = None;
+                if self.host.as_ref().is_some_and(|h| h.return_focus()) {
+                    eprintln!("click activated the bar; handed focus back to Keynote");
+                }
+            }
+        }
+
+        // The press may have reset the clock to idle, which hides the button.
+        let visible = self.timer.phase() != Phase::Idle;
+        if !visible {
+            self.reset_confirm.cancel();
+        }
+        Some(ResetButton {
+            rect,
+            visible,
+            armed: self.reset_confirm.armed(now),
+            hovered,
+        })
     }
 
     fn status_line(&self) -> Option<(String, Color32)> {
@@ -233,6 +387,11 @@ mod palette {
     pub const FLASH: Color32 = Color32::from_rgba_premultiplied(90, 60, 10, 90);
     pub const TORTOISE: Color32 = Color32::from_rgb(120, 190, 110);
     pub const HARE: Color32 = Color32::from_rgb(240, 200, 140);
+    pub const BUTTON: Color32 = Color32::from_rgb(60, 60, 70);
+    pub const BUTTON_HOVER: Color32 = Color32::from_rgb(85, 85, 98);
+    /// Armed reset: a dark red that keeps the white label readable.
+    pub const CONFIRM: Color32 = Color32::from_rgb(150, 50, 50);
+    pub const CONFIRM_HOVER: Color32 = Color32::from_rgb(180, 62, 62);
 }
 
 impl eframe::App for App {
@@ -243,6 +402,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         self.ingest(now);
+        let reset = self.reset_button(ui, now);
         let pacing = Pacing::compute(&self.schedule, &self.timer, self.last_slide, now);
         let status = self.status_line();
 
@@ -262,9 +422,12 @@ impl eframe::App for App {
             status.as_ref(),
             show_legend,
             blink,
+            reset.as_ref(),
         );
 
         // Smooth tortoise motion; the poller also wakes us on each new snapshot.
+        // This also keeps the cursor check over the reset button within a
+        // frame, and lets an unconfirmed reset revert on time.
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
@@ -276,6 +439,7 @@ fn draw(
     status: Option<&(String, Color32)>,
     show_legend: bool,
     blink_on: bool,
+    reset: Option<&ResetButton>,
 ) {
     let full = ui.max_rect();
     let painter = ui.painter();
@@ -285,13 +449,13 @@ fn draw(
     }
 
     let h = full.height();
-    let margin = (h * 0.25).clamp(12.0, 40.0);
+    let margin = margin(h);
     let font_big = FontId::proportional((h * 0.34).clamp(14.0, 40.0));
-    let font_small = FontId::proportional((h * 0.22).clamp(11.0, 24.0));
+    let font_small = FontId::proportional(small_size(h));
     let emoji_size = (h * 0.30).clamp(14.0, 36.0);
 
     // Left block: elapsed / total and state.
-    let left_w = (h * 2.6).clamp(120.0, 260.0);
+    let left_w = left_width(h);
     let (phase_label, phase_color) = match p.phase {
         Phase::Idle => (
             match &schedule.title {
@@ -355,8 +519,20 @@ fn draw(
         palette::MUTED,
     );
 
+    // Reset button between the left block and the track. Its slot is kept
+    // whenever buttons are enabled, so the track does not jump when it shows.
+    if let Some(b) = reset
+        && b.visible
+    {
+        draw_reset(painter, b, font_small.clone());
+    }
+
     // Track in the middle.
-    let track_left = full.left() + margin + left_w;
+    let track_left = if let Some(b) = reset {
+        b.rect.right() + margin * 0.5
+    } else {
+        full.left() + margin + left_w
+    };
     let track_right = full.right() - margin - right_w;
     if track_right - track_left < 80.0 {
         return;
@@ -437,6 +613,53 @@ fn draw(
         }
         None => {}
     }
+}
+
+fn margin(h: f32) -> f32 {
+    (h * 0.25).clamp(12.0, 40.0)
+}
+
+fn left_width(h: f32) -> f32 {
+    (h * 2.6).clamp(120.0, 260.0)
+}
+
+fn small_size(h: f32) -> f32 {
+    (h * 0.22).clamp(11.0, 24.0)
+}
+
+/// Where the reset button sits on a bar filling `full`: right of the clock
+/// block, vertically centred, clear of the track and the bottom line. Both
+/// drawing and hit-testing use this one rect.
+pub fn button_rect(full: Rect) -> Rect {
+    let h = full.height();
+    let font = small_size(h);
+    let size = vec2(font * 6.0, font * 1.8);
+    let left = full.left() + margin(h) + left_width(h) + font * 0.5;
+    Rect::from_min_size(pos2(left, full.center().y - size.y / 2.0), size)
+}
+
+fn draw_reset(painter: &egui::Painter, b: &ResetButton, font: FontId) {
+    let (label, fill) = match (b.armed, b.hovered) {
+        (true, true) => ("確定重設？", palette::CONFIRM_HOVER),
+        (true, false) => ("確定重設？", palette::CONFIRM),
+        (false, true) => ("重設", palette::BUTTON_HOVER),
+        (false, false) => ("重設", palette::BUTTON),
+    };
+    let radius = b.rect.height() * 0.3;
+    painter.rect_filled(b.rect, radius, fill);
+    painter.rect_stroke(
+        b.rect,
+        radius,
+        Stroke::new(1.0, palette::MUTED),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        b.rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        palette::TEXT,
+    );
 }
 
 /// `🐢 時間  🐇 目前頁  ● 超前  ● 準時  ● 落後`, centred on `anchor`.
@@ -566,6 +789,78 @@ mod tests {
     }
 
     #[test]
+    fn confirm_needs_a_second_click_within_the_window() {
+        let t0 = Instant::now();
+        let mut c = Confirm::default();
+        assert!(!c.armed(t0));
+        assert!(!c.click(t0));
+        assert!(c.armed(t0 + Duration::from_secs(1)));
+        assert!(c.click(t0 + Duration::from_millis(2900)));
+        // Confirming disarms it.
+        assert!(!c.armed(t0 + Duration::from_millis(2950)));
+    }
+
+    #[test]
+    fn confirm_reverts_after_the_window() {
+        let t0 = Instant::now();
+        let mut c = Confirm::default();
+        c.click(t0);
+        assert!(!c.armed(t0 + CONFIRM_WINDOW));
+        // A late click only arms it again.
+        assert!(!c.click(t0 + CONFIRM_WINDOW));
+        assert!(c.armed(t0 + CONFIRM_WINDOW + Duration::from_secs(1)));
+        assert!(c.click(t0 + CONFIRM_WINDOW + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn confirm_cancel_disarms() {
+        let t0 = Instant::now();
+        let mut c = Confirm::default();
+        c.click(t0);
+        c.cancel();
+        assert!(!c.armed(t0));
+        assert!(!c.click(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn window_point_flips_y_on_the_main_screen() {
+        // A 72 pt bar along the bottom of a 1440x900 main screen.
+        let frame = (0.0, 0.0, 72.0);
+        assert_eq!(window_point((100.0, 72.0), frame), pos2(100.0, 0.0));
+        assert_eq!(window_point((100.0, 0.0), frame), pos2(100.0, 72.0));
+        assert_eq!(window_point((10.0, 50.0), frame), pos2(10.0, 22.0));
+    }
+
+    #[test]
+    fn window_point_on_a_secondary_screen() {
+        // External display left of and below the main one.
+        let frame = (-1920.0, -300.0, 72.0);
+        assert_eq!(window_point((-1900.0, -250.0), frame), pos2(20.0, 22.0));
+        // The same point on the main screen is far outside this window.
+        let p = window_point((20.0, 22.0), frame);
+        assert!(p.x > 1900.0 && p.y < 0.0);
+    }
+
+    #[test]
+    fn button_hit_test_matches_its_slot() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 72.0));
+        let b = button_rect(full);
+        let frame = (0.0, 0.0, 72.0);
+        // Centre of the button in AppKit coordinates (y up).
+        let centre = (b.center().x as f64, 72.0 - b.center().y as f64);
+        assert!(b.contains(window_point(centre, frame)));
+        // The clock block, the track and the bottom line are outside it.
+        assert!(!b.contains(window_point((30.0, 36.0), frame)));
+        assert!(!b.contains(window_point((720.0, 36.0), frame)));
+        assert!(!b.contains(window_point((b.center().x as f64, 2.0), frame)));
+        // Clear of the left block and inside the bar.
+        assert!(b.left() > margin(72.0) + left_width(72.0));
+        assert!(b.top() > 0.0 && b.bottom() < 72.0);
+        // Room for the armed label in the button font.
+        assert!(b.width() >= small_size(72.0) * 5.5);
+    }
+
+    #[test]
     fn formats() {
         assert_eq!(fmt_clock(0.0), "00:00");
         assert_eq!(fmt_clock(2400.0), "40:00");
@@ -593,7 +888,7 @@ mod font_tests {
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計🐢🐇●";
+        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計重設確定？🐢🐇●";
         let font = egui::FontId::proportional(20.0);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.fonts_mut(|f| {

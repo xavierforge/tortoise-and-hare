@@ -65,6 +65,11 @@ struct Cli {
     #[arg(long, value_name = "N")]
     start_slide: Option<usize>,
 
+    /// No reset button: the whole bar stays click-through, as in earlier
+    /// versions.
+    #[arg(long)]
+    no_buttons: bool,
+
     /// Print the attached displays and exit.
     #[arg(long)]
     list_screens: bool,
@@ -281,6 +286,7 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
         );
     };
     let height = cli.height;
+    let buttons = !cli.no_buttons;
     let timer = Timer::new(schedule.on_resume).with_offset(offset);
     let gate = StartGate::new(schedule.start_on, schedule.on_resume);
 
@@ -305,12 +311,23 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
             let mtm = MainThreadMarker::new().expect("eframe creation runs on the main thread");
             macos::hide_from_dock(mtm);
             let window = macos::ns_window(cc).expect("resolve NSWindow");
+            let host: Option<Box<dyn ui::Host>> = if buttons {
+                if !macos::make_nonactivating(&window) {
+                    eprintln!(
+                        "could not make the bar a non-activating panel; a click on the \
+                         reset button hands focus back to Keynote instead"
+                    );
+                }
+                Some(Box::new(macos::Host::new(window.clone(), mtm)))
+            } else {
+                None
+            };
             macos::make_overlay(&window);
             macos::pin_to_bottom(&window, target, height);
 
             let ctx = cc.egui_ctx.clone();
             let poller = Poller::spawn(poll, move || ctx.request_repaint());
-            Ok(Box::new(ui::App::new(schedule, timer, gate, poller)))
+            Ok(Box::new(ui::App::new(schedule, timer, gate, poller, host)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))

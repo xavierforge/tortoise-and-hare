@@ -95,7 +95,8 @@ Flags: `--height <points>` (default 72), `--poll-ms <ms>` (default 500),
 and exit), `--on-resume continue|reset` and `--start-on advance|play` override
 the file or the defaults, `--start-slide N` starts the clock at slide N's
 planned start (for rehearsing from the middle of the deck; start the Keynote
-slideshow from that same slide).
+slideshow from that same slide), `--no-buttons` hides the reset button and
+keeps the whole bar click-through.
 
 By default (`start_on = "advance"`) the timer waits while you sit on the slide
 the slideshow started on, so you can enter play mode early; the bar shows
@@ -108,6 +109,22 @@ depending on `on_resume` (a reset waits on the slide it restarts on again).
 If you speak over your cover slide, duplicate it: the first copy is the waiting
 slide, and you press next when you start talking.
 
+## Reset button
+
+Once the clock has started (playing or paused), a small "重設" button sits
+between the clock and the track, for when the clock was started by accident.
+The first click turns it into "確定重設？" for 3 seconds; a second click in that
+time resets, otherwise it turns back. A reset puts the clock back to where it
+starts (0, or slide N's planned start with `--start-slide N`) and waits again:
+if the slideshow is still playing, the bar holds on the slide that is showing
+and the clock starts on your next slide change. With `start_on = "play"` it
+restarts from that point at once while the slideshow plays.
+
+Only the button takes clicks; the rest of the bar stays click-through, so
+clicks there still reach Keynote. Clicking the button does not take keyboard
+focus from Keynote, so a clicker keeps advancing slides. Pass `--no-buttons`
+for a bar with no button at all.
+
 The first time you run it, macOS will ask to allow the program to control
 Keynote (Automation permission). Approve it, or the poller will report an error
 in the bar's status line.
@@ -119,6 +136,15 @@ in the bar's status line.
   `CanJoinAllSpaces | FullScreenAuxiliary | Stationary`, turns on
   `ignoresMouseEvents`, hides the app from the Dock (`Accessory` policy), and
   pins the frame to the bottom of the chosen `NSScreen`.
+- For the reset button, the window's class is swapped at startup for an
+  `NSPanel` subclass that refuses key and main status, with the
+  `NonactivatingPanel` style, so a click on it neither activates the app nor
+  takes focus from Keynote. Each frame (about 30 a second) the bar reads the
+  global cursor position (`NSEvent::mouseLocation`), converts it to window
+  coordinates, and turns `ignoresMouseEvents` off only while the cursor is
+  over the visible button. If a click activates the app anyway, activation is
+  handed straight back to Keynote, and a line saying so is printed.
+  `--no-buttons` skips all of this.
 - `osascript` is run from a background thread; the UI thread only reads the
   latest snapshot.
 - Labels are in Traditional Chinese; eframe's `system_fonts` feature pulls the
@@ -135,6 +161,7 @@ in the bar's status line.
 | Blue text / fill | On time: the clock is inside the slide's window; shows seconds left |
 | Red text / fill | Behind: the clock is past the slide's planned end |
 | Yellow bottom line | Warning, e.g. slide count differs from the schedule |
+| "重設" button | Reset the clock; click again on "確定重設？" within 3 s to confirm |
 | Grey | Idle, waiting for the first slide change, or Keynote not available |
 
 ## License

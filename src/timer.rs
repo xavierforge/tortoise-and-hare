@@ -81,6 +81,15 @@ impl Timer {
         }
     }
 
+    /// Put the clock back to its offset, as if it had never started. The next
+    /// rising `playing` observation starts it again from there.
+    pub fn reset(&mut self) {
+        self.banked = self.offset;
+        self.running_since = None;
+        self.started = false;
+        self.last_playing = false;
+    }
+
     pub fn elapsed(&self, now: Instant) -> Duration {
         match self.running_since {
             Some(since) => self.banked + now.saturating_duration_since(since),
@@ -143,6 +152,14 @@ impl StartGate {
             }
         }
         self.open
+    }
+
+    /// Re-arm the gate after a manual reset. Under [`StartPolicy::Advance`]
+    /// the next playing observation waits on whatever slide is showing then;
+    /// under [`StartPolicy::Play`] the gate keeps following `playing`.
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.waiting_on = None;
     }
 
     /// True while playing but still held on the waiting slide.
@@ -324,6 +341,136 @@ mod tests {
         assert_eq!(
             t.elapsed(now + Duration::from_secs(140)),
             Duration::from_secs(10)
+        );
+    }
+
+    /// Feed one (playing, slide) observation through gate and timer.
+    fn step(g: &mut StartGate, t: &mut Timer, playing: bool, slide: usize, now: Instant) {
+        t.observe(g.observe(playing, slide), now);
+    }
+
+    /// The manual reset as the bar performs it: re-arm both, then re-apply
+    /// the latest observation at once.
+    fn manual_reset(g: &mut StartGate, t: &mut Timer, playing: bool, slide: usize, now: Instant) {
+        g.reset();
+        t.reset();
+        step(g, t, playing, slide, now);
+    }
+
+    #[test]
+    fn reset_while_running_rearms_and_holds_on_the_current_slide() {
+        let now = t0();
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        let mut t = Timer::new(ResumePolicy::Continue);
+        step(&mut g, &mut t, true, 1, now);
+        step(&mut g, &mut t, true, 2, now + Duration::from_secs(10));
+        step(&mut g, &mut t, true, 3, now + Duration::from_secs(40));
+        assert_eq!(t.phase(), Phase::Running);
+
+        manual_reset(&mut g, &mut t, true, 3, now + Duration::from_secs(50));
+        assert_eq!(t.phase(), Phase::Idle);
+        assert!(g.waiting());
+        assert_eq!(t.elapsed(now + Duration::from_secs(90)), Duration::ZERO);
+        // Later polls of the same slide keep holding.
+        step(&mut g, &mut t, true, 3, now + Duration::from_secs(90));
+        assert_eq!(t.phase(), Phase::Idle);
+        // The next advance starts it again from zero.
+        step(&mut g, &mut t, true, 4, now + Duration::from_secs(100));
+        assert_eq!(t.phase(), Phase::Running);
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(107)),
+            Duration::from_secs(7)
+        );
+    }
+
+    #[test]
+    fn reset_returns_to_the_offset() {
+        let now = t0();
+        let offset = Duration::from_secs(600);
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        let mut t = Timer::new(ResumePolicy::Continue).with_offset(offset);
+        step(&mut g, &mut t, true, 5, now);
+        step(&mut g, &mut t, true, 6, now + Duration::from_secs(1));
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(31)),
+            Duration::from_secs(630)
+        );
+        manual_reset(&mut g, &mut t, true, 6, now + Duration::from_secs(31));
+        assert_eq!(t.elapsed(now + Duration::from_secs(60)), offset);
+        step(&mut g, &mut t, true, 7, now + Duration::from_secs(60));
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(65)),
+            Duration::from_secs(605)
+        );
+    }
+
+    #[test]
+    fn reset_under_play_restarts_from_the_offset_at_once() {
+        let now = t0();
+        let offset = Duration::from_secs(120);
+        let mut g = gate(StartPolicy::Play, ResumePolicy::Continue);
+        let mut t = Timer::new(ResumePolicy::Continue).with_offset(offset);
+        step(&mut g, &mut t, true, 1, now);
+        step(&mut g, &mut t, true, 4, now + Duration::from_secs(50));
+        manual_reset(&mut g, &mut t, true, 4, now + Duration::from_secs(60));
+        assert_eq!(t.phase(), Phase::Running);
+        assert!(!g.waiting());
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(63)),
+            Duration::from_secs(123)
+        );
+    }
+
+    #[test]
+    fn reset_under_play_while_stopped_waits_for_the_next_play() {
+        let now = t0();
+        let mut g = gate(StartPolicy::Play, ResumePolicy::Continue);
+        let mut t = Timer::new(ResumePolicy::Continue);
+        step(&mut g, &mut t, true, 1, now);
+        step(&mut g, &mut t, false, 3, now + Duration::from_secs(30));
+        manual_reset(&mut g, &mut t, false, 3, now + Duration::from_secs(40));
+        assert_eq!(t.phase(), Phase::Idle);
+        assert_eq!(t.elapsed(now + Duration::from_secs(50)), Duration::ZERO);
+        step(&mut g, &mut t, true, 3, now + Duration::from_secs(50));
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(52)),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn reset_while_paused_goes_idle_and_rearms_for_the_next_play() {
+        let now = t0();
+        let mut g = gate(StartPolicy::Advance, ResumePolicy::Continue);
+        let mut t = Timer::new(ResumePolicy::Continue);
+        step(&mut g, &mut t, true, 1, now);
+        step(&mut g, &mut t, true, 2, now + Duration::from_secs(5));
+        step(&mut g, &mut t, false, 2, now + Duration::from_secs(65));
+        assert_eq!(t.phase(), Phase::Paused);
+
+        manual_reset(&mut g, &mut t, false, 2, now + Duration::from_secs(70));
+        assert_eq!(t.phase(), Phase::Idle);
+        assert!(!g.waiting());
+        assert_eq!(t.elapsed(now + Duration::from_secs(80)), Duration::ZERO);
+        // Even under `continue`, the next play waits on its slide again.
+        step(&mut g, &mut t, true, 2, now + Duration::from_secs(80));
+        assert!(g.waiting());
+        assert_eq!(t.phase(), Phase::Idle);
+        step(&mut g, &mut t, true, 3, now + Duration::from_secs(90));
+        assert_eq!(t.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn reset_under_reset_resume_does_not_double_reset() {
+        let now = t0();
+        let mut t = Timer::new(ResumePolicy::Reset).with_offset(Duration::from_secs(60));
+        t.observe(true, now);
+        t.reset();
+        assert_eq!(t.phase(), Phase::Idle);
+        t.observe(true, now + Duration::from_secs(10));
+        assert_eq!(
+            t.elapsed(now + Duration::from_secs(14)),
+            Duration::from_secs(64)
         );
     }
 }
