@@ -1,4 +1,8 @@
-# Tortoise & Hare schedule
+# Tortoise & Hare schedule (example)
+#
+# By default the timings come from the presenter notes of the deck open in
+# Keynote. This file is an override: copy it, edit it, and pass it with
+# `--config <file>`; the presenter notes are then not read at all.
 #
 # One entry per Keynote slide, in order. Each value is the number of
 # seconds you plan to spend on that slide. The program sums them into
@@ -13,6 +17,12 @@ title = "Demo talk"
 #   "continue" - keep the elapsed time and carry on (default)
 #   "reset"    - start the clock from zero again
 on_resume = "continue"
+
+# When the clock starts once the slideshow is playing:
+#   "advance" - wait on the slide the show starts on until the first
+#               slide change (default); that slide's entry is not counted
+#   "play"    - start as soon as the slideshow plays
+start_on = "advance"
 
 slides = [
   30,   # 1  title

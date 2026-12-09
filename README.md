@@ -83,8 +83,9 @@ slides = [30, 90, 120, 120, 180]   # seconds per slide, in order
 ```
 
 The total talk length and each slide's planned start/end are derived from the
-list. See `slides.toml` for a commented example. Without a file, `on_resume`
-and `start_on` come from the flags below or their defaults.
+list. `slides.example.toml` is a commented example: copy it to `slides.toml`
+(which git ignores) and edit that. Without a file, `on_resume` and `start_on`
+come from the flags below or their defaults.
 
 ## Running
 
