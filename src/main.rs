@@ -326,6 +326,10 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
         );
     };
     let height = cli.height;
+    let source = match cli.config {
+        Some(_) => ui::Source::Config,
+        None => ui::Source::Deck,
+    };
     let buttons = !cli.no_buttons;
     let timer = Timer::new(schedule.on_resume).with_offset(offset);
     let gate = StartGate::new(schedule.start_on, schedule.on_resume);
@@ -374,7 +378,9 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
 
             let ctx = cc.egui_ctx.clone();
             let poller = Poller::spawn(poll, move || ctx.request_repaint());
-            Ok(Box::new(ui::App::new(schedule, timer, gate, poller, host)))
+            Ok(Box::new(ui::App::new(
+                schedule, source, timer, gate, poller, host,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))

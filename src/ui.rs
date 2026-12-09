@@ -116,6 +116,23 @@ pub fn fmt_signed(seconds: f64) -> String {
     format!("{sign}{}", fmt_span(seconds))
 }
 
+/// Where the schedule came from, for wording the slide count warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `--config` file.
+    Config,
+    /// The deck's presenter notes, read once at startup.
+    Deck,
+}
+
+/// The warning shown when Keynote's slide count differs from the schedule's.
+pub fn slide_count_warning(source: Source, keynote: usize, schedule: usize) -> String {
+    match source {
+        Source::Config => format!("注意: Keynote 有 {keynote} 頁，設定檔有 {schedule} 頁"),
+        Source::Deck => format!("簡報頁數已變動（原 {schedule} 頁，現 {keynote} 頁），請重開工具"),
+    }
+}
+
 /// What the bar needs from the platform window to offer its reset button
 /// while staying click-through everywhere else.
 pub trait Host {
@@ -183,6 +200,7 @@ const FOCUS_RETURN_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct App {
     schedule: Schedule,
+    source: Source,
     timer: Timer,
     gate: StartGate,
     poller: Poller,
@@ -224,6 +242,7 @@ const LEGEND_SECS: u64 = 5;
 impl App {
     pub fn new(
         schedule: Schedule,
+        source: Source,
         timer: Timer,
         gate: StartGate,
         poller: Poller,
@@ -231,6 +250,7 @@ impl App {
     ) -> Self {
         Self {
             schedule,
+            source,
             timer,
             gate,
             poller,
@@ -359,10 +379,7 @@ impl App {
                 if *slide_count != self.schedule.slide_count() =>
             {
                 Some((
-                    format!(
-                        "注意: Keynote 有 {slide_count} 頁，設定檔有 {} 頁",
-                        self.schedule.slide_count()
-                    ),
+                    slide_count_warning(self.source, *slide_count, self.schedule.slide_count()),
                     palette::WARN,
                 ))
             }
@@ -861,6 +878,18 @@ mod tests {
     }
 
     #[test]
+    fn slide_count_warning_names_the_source() {
+        assert_eq!(
+            slide_count_warning(Source::Config, 12, 10),
+            "注意: Keynote 有 12 頁，設定檔有 10 頁"
+        );
+        assert_eq!(
+            slide_count_warning(Source::Deck, 12, 10),
+            "簡報頁數已變動（原 10 頁，現 12 頁），請重開工具"
+        );
+    }
+
+    #[test]
     fn formats() {
         assert_eq!(fmt_clock(0.0), "00:00");
         assert_eq!(fmt_clock(2400.0), "40:00");
@@ -888,7 +917,7 @@ mod font_tests {
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計重設確定？🐢🐇●";
+        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計重設確定？，簡報數已變動原現請工具（）🐢🐇●";
         let font = egui::FontId::proportional(20.0);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.fonts_mut(|f| {
