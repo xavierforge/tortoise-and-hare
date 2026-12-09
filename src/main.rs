@@ -7,25 +7,34 @@ mod config;
 mod keynote;
 #[cfg(target_os = "macos")]
 mod macos;
+mod notes;
 mod timer;
 mod ui;
 
-use std::path::PathBuf;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::config::{ResumePolicy, Schedule, StartPolicy};
-use crate::keynote::Poller;
+use crate::keynote::{DeckQuery, Poller};
 use crate::timer::{StartGate, Timer};
 
 #[derive(Parser, Debug)]
 #[command(name = "tortoise-and-hare", version, about)]
 struct Cli {
-    /// TOML schedule with per-slide seconds.
-    #[arg(short, long, default_value = "slides.toml")]
-    config: PathBuf,
+    /// TOML schedule with per-slide seconds. Without it the schedule is read
+    /// from the presenter notes of the deck open in Keynote.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// Planned talk length in minutes, for slides without a time tag in
+    /// their presenter notes. Overrides a `[talk ...]` tag; not allowed with
+    /// --config.
+    #[arg(long, value_name = "MINUTES")]
+    minutes: Option<f64>,
 
     /// Which display to draw on: 0 = main (usually your laptop / presenter
     /// display), 1 = the first external display, and so on.
@@ -63,6 +72,10 @@ struct Cli {
     /// Query Keynote once, print the result, and exit.
     #[arg(long)]
     check: bool,
+
+    /// Print the resolved schedule and exit without opening the bar.
+    #[arg(long)]
+    plan: bool,
 }
 
 fn main() -> Result<()> {
@@ -76,38 +89,38 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut schedule = Schedule::load(&cli.config)?;
-    if let Some(policy) = cli.on_resume {
-        schedule.on_resume = policy;
+    if cli.list_screens {
+        return list_screens();
     }
-    if let Some(policy) = cli.start_on {
-        schedule.start_on = policy;
-    }
-    let offset = match cli.start_slide {
-        None => Duration::ZERO,
-        Some(n) if n >= 1 && n <= schedule.slide_count() => {
-            Duration::from_secs_f64(schedule.start_of(n - 1))
-        }
-        Some(n) => bail!(
-            "--start-slide {n} is out of range (schedule has {} slides)",
-            schedule.slide_count()
-        ),
-    };
+
     let first_slide = cli.start_slide.unwrap_or(1);
-    // The waiting slide's planned time is not counted, so the tortoise and the
-    // hare both sit at its planned start when the clock opens on the advance.
-    // Zeroing slide N leaves slide N's own start (the offset) unchanged.
+    let loaded = match &cli.config {
+        Some(path) => from_config(&cli, path)?,
+        None => from_deck(&cli)?,
+    };
+    let schedule = loaded.schedule;
+    let offset = Duration::from_secs_f64(schedule.start_of(first_slide - 1));
+
+    if cli.plan {
+        print_plan(
+            &schedule,
+            &loaded.origins,
+            &loaded.source,
+            &loaded.total_from,
+        );
+        return Ok(());
+    }
+
     let wait_note = match schedule.start_on {
-        StartPolicy::Advance => {
-            schedule.zero_slide(first_slide - 1)?;
-            format!(", slide {first_slide} not timed (waiting slide)")
-        }
+        StartPolicy::Advance => format!(", slide {first_slide} not timed (waiting slide)"),
         StartPolicy::Play => String::new(),
     };
     eprintln!(
-        "{} slides, {} total, on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide})",
+        "{}: {} slides, {} total ({}), on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide})",
+        loaded.source,
         schedule.slide_count(),
         ui::fmt_clock(schedule.total),
+        loaded.total_from,
         schedule.on_resume,
         schedule.start_on,
         ui::fmt_clock(offset.as_secs_f64()),
@@ -116,18 +129,150 @@ fn main() -> Result<()> {
     run(cli, schedule, offset)
 }
 
+/// The schedule plus what `--plan` and the startup line say about it.
+struct Loaded {
+    schedule: Schedule,
+    /// Per slide: where its planned time came from.
+    origins: Vec<&'static str>,
+    /// Deck name or config path.
+    source: String,
+    /// Where the total came from.
+    total_from: String,
+}
+
+fn check_start_slide(cli: &Cli, slide_count: usize) -> Result<()> {
+    match cli.start_slide {
+        Some(n) if n == 0 || n > slide_count => {
+            bail!("--start-slide {n} is out of range (schedule has {slide_count} slides)")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `--config`: the file sets every slide; presenter notes are not read.
+fn from_config(cli: &Cli, path: &Path) -> Result<Loaded> {
+    if cli.minutes.is_some() {
+        bail!(
+            "--minutes cannot be combined with --config: the file already sets every slide's time"
+        );
+    }
+    let mut schedule = Schedule::load(path)?;
+    if let Some(policy) = cli.on_resume {
+        schedule.on_resume = policy;
+    }
+    if let Some(policy) = cli.start_on {
+        schedule.start_on = policy;
+    }
+    check_start_slide(cli, schedule.slide_count())?;
+    let mut origins = vec!["file"; schedule.slide_count()];
+    // The waiting slide's planned time is not counted, so the tortoise and the
+    // hare both sit at its planned start when the clock opens on the advance.
+    // Zeroing slide N leaves slide N's own start (the offset) unchanged.
+    if schedule.start_on == StartPolicy::Advance {
+        let idx = cli.start_slide.unwrap_or(1) - 1;
+        schedule.zero_slide(idx)?;
+        origins[idx] = "waiting";
+    }
+    Ok(Loaded {
+        schedule,
+        origins,
+        source: format!("config {}", path.display()),
+        total_from: "sum of the file".into(),
+    })
+}
+
+/// No `--config`: plan from the open deck's presenter notes.
+fn from_deck(cli: &Cli) -> Result<Loaded> {
+    let deck = match keynote::query_deck() {
+        Ok(DeckQuery::Deck(deck)) => deck,
+        Ok(DeckQuery::NotRunning) => {
+            bail!("Keynote is not running: open the deck in Keynote first, or pass --config <file>")
+        }
+        Ok(DeckQuery::NoDocument) => {
+            bail!("Keynote has no open document: open the deck first, or pass --config <file>")
+        }
+        Err(e) => bail!("reading the deck from Keynote: {e}"),
+    };
+    let flag_total = match cli.minutes {
+        None => None,
+        Some(m) if m.is_finite() && m > 0.0 => Some(m * 60.0),
+        Some(m) => bail!("--minutes {m} must be a positive number"),
+    };
+    let on_resume = cli.on_resume.unwrap_or_default();
+    let start_on = cli.start_on.unwrap_or_default();
+    check_start_slide(cli, deck.slides.len())?;
+    let waiting = (start_on == StartPolicy::Advance).then(|| cli.start_slide.unwrap_or(1) - 1);
+
+    let plan = notes::allocate(&deck.slides, waiting, flag_total, ask_minutes)?;
+    for message in &plan.messages {
+        eprintln!("{message}");
+    }
+    let mut schedule =
+        Schedule::from_durations(plan.durations, Some(deck.name.clone()), on_resume)?;
+    schedule.start_on = start_on;
+    Ok(Loaded {
+        schedule,
+        origins: plan.origins.iter().map(|o| o.label()).collect(),
+        source: format!("deck \"{}\"", deck.name),
+        total_from: plan.total_source.to_string(),
+    })
+}
+
+/// Ask for the talk length on the terminal, in seconds.
+fn ask_minutes() -> Result<f64> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        bail!("no talk length: add [talk 30m] to a slide's presenter notes, or pass --minutes <N>");
+    }
+    eprint!("Planned talk length in minutes: ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line)?;
+    match line.trim().parse::<f64>() {
+        Ok(m) if m.is_finite() && m > 0.0 => Ok(m * 60.0),
+        _ => bail!("{:?} is not a positive number of minutes", line.trim()),
+    }
+}
+
+fn print_plan(schedule: &Schedule, origins: &[&str], source: &str, total_from: &str) {
+    println!("slide  start     planned   from");
+    for (i, origin) in origins.iter().enumerate() {
+        println!(
+            "{:>5}  {:<8}  {:<8}  {origin}",
+            i + 1,
+            ui::fmt_clock(schedule.start_of(i)),
+            ui::fmt_clock(schedule.durations[i]),
+        );
+    }
+    println!(
+        "total  {} ({total_from}), {} slides, from {source}",
+        ui::fmt_clock(schedule.total),
+        schedule.slide_count(),
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn list_screens() -> Result<()> {
+    use objc2::MainThreadMarker;
+
+    let mtm = MainThreadMarker::new().context("must start on the main thread")?;
+    for (i, s) in macos::screens(mtm).iter().enumerate() {
+        println!("screen {i}: {}x{} at ({}, {})", s.width, s.height, s.x, s.y);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn list_screens() -> Result<()> {
+    bail!("this tool drives Keynote and only runs on macOS")
+}
+
 #[cfg(target_os = "macos")]
 fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
     use objc2::MainThreadMarker;
 
     let mtm = MainThreadMarker::new().context("must start on the main thread")?;
     let screens = macos::screens(mtm);
-    if cli.list_screens {
-        for (i, s) in screens.iter().enumerate() {
-            println!("screen {i}: {}x{} at ({}, {})", s.width, s.height, s.x, s.y);
-        }
-        return Ok(());
-    }
     let Some(target) = screens.get(cli.screen).copied() else {
         bail!(
             "screen {} does not exist ({} attached); try --list-screens",

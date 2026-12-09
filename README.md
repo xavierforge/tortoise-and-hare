@@ -18,7 +18,57 @@ Nothing is driven by keyboard hooks. A background thread asks Keynote every
 animations within a slide do not move the hare, and jumping back or forward
 snaps it to the right place immediately.
 
-## Schedule file
+## Quick start
+
+1. Open the deck in Keynote.
+2. Optionally put `[talk 30m]` in slide 1's presenter notes (or pass
+   `--minutes 30`).
+3. Run it:
+
+```sh
+cargo run --release                  # bar on the main display
+cargo run --release -- --screen 1    # bar on the external display
+cargo run --release -- --plan        # print the planned schedule and exit
+```
+
+The schedule is read once at startup from the front document's presenter
+notes, so the timings live inside the deck and follow slides when you reorder,
+duplicate or delete them. If no total is found and some slides are untagged,
+it asks "Planned talk length in minutes: " on the terminal.
+
+## Time tags in presenter notes
+
+Tags are bracketed, case-insensitive, and may sit anywhere in a slide's notes,
+among your own text. Only the first tag of each kind on a slide counts.
+
+| Tag | Meaning |
+| --- | --- |
+| `[talk 30m]`, `[talk 1h]`, `[talk 45m30s]` | Planned length of the whole talk (any slide; the first one wins, with a warning if there are more) |
+| `[90s]`, `[2m]`, `[1m30s]`, `[1h]` | Planned time for this slide |
+
+A duration is whole numbers with units `h`, `m`, `s` in that order, adding up to
+more than zero. Anything else in brackets, like `[click]`, `[demo]`, `[1]`,
+`[0s]` or `[1.5m]`, is not a tag and is ignored.
+
+How the time is shared out:
+
+- Skipped slides get no time. Neither does the waiting slide (see below) with
+  `start_on = advance`; a slide tag on it is ignored, with a note at startup.
+- Tagged slides get their tag.
+- The other slides share what is left of the total equally.
+- The total comes from `--minutes`, else `[talk ...]`, else the prompt. If
+  every timed slide is tagged, no total is needed: the plan is their sum (also
+  when that sum is under a given total, with a note).
+- Tags adding up to more than the total are an error, and so are tags that
+  use up the whole total while untagged slides are left.
+
+`--plan` prints each slide's planned start, planned time and where it came
+from (`tag`, `shared`, `skipped`, `waiting`), then the total and its source.
+
+## Schedule file (override)
+
+`--config <file>` uses a TOML file instead, and the presenter notes are not read
+at all (`--minutes` cannot be combined with it):
 
 ```toml
 title = "Demo talk"
@@ -28,21 +78,24 @@ slides = [30, 90, 120, 120, 180]   # seconds per slide, in order
 ```
 
 The total talk length and each slide's planned start/end are derived from the
-list. See `slides.toml` for a commented example.
+list. See `slides.toml` for a commented example. Without a file, `on_resume`
+and `start_on` come from the flags below or their defaults.
 
 ## Running
 
 ```sh
-cargo run --release -- --config slides.toml            # bar on the main display
-cargo run --release -- --config slides.toml --screen 1 # bar on the external display
+cargo run --release -- --config slides.toml            # schedule from a file
+cargo run --release -- --minutes 25 --plan             # check a plan for 25 minutes
 cargo run --release -- --list-screens                  # see what is attached
 cargo run --release -- --check                         # one Keynote query, then exit
 ```
 
 Flags: `--height <points>` (default 72), `--poll-ms <ms>` (default 500),
-`--on-resume continue|reset` and `--start-on advance|play` override the file,
-`--start-slide N` starts the clock at slide N's planned start (for rehearsing
-from the middle of the deck; start the Keynote slideshow from that same slide).
+`--minutes <N>` (talk length, fractions allowed), `--plan` (print the schedule
+and exit), `--on-resume continue|reset` and `--start-on advance|play` override
+the file or the defaults, `--start-slide N` starts the clock at slide N's
+planned start (for rehearsing from the middle of the deck; start the Keynote
+slideshow from that same slide).
 
 By default (`start_on = "advance"`) the timer waits while you sit on the slide
 the slideshow started on, so you can enter play mode early; the bar shows
