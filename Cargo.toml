@@ -1,5 +1,5 @@
 [package]
-name = "tortoise_and_hare"
+name = "tortoise-and-hare"
 version = "0.1.0"
 edition = "2024"
 description = "Full-screen-safe Keynote pacing timer for macOS: a tortoise for the clock, a hare for your slides"

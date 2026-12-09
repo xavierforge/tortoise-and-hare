@@ -21,7 +21,7 @@ use crate::keynote::Poller;
 use crate::timer::Timer;
 
 #[derive(Parser, Debug)]
-#[command(name = "tortoise_and_hare", version, about)]
+#[command(name = "tortoise-and-hare", version, about)]
 struct Cli {
     /// TOML schedule with per-slide seconds.
     #[arg(short, long, default_value = "slides.toml")]
