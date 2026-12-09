@@ -19,6 +19,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSScreen", "NSGraphics", "NSApplication", "NSRunningApplication", "NSEvent", "NSPanel"] }
 objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSArray", "NSThread", "NSString"] }
 raw-window-handle = "0.6"
+# Only for the macOS event loop builder extension; the same version eframe uses.
+winit = { version = "0.30.13", default-features = false }
 
 [profile.release]
 opt-level = 3

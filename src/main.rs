@@ -300,6 +300,13 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
             .with_resizable(false)
             .with_has_shadow(false)
             .with_inner_size([target.width as f32, height as f32]),
+        // winit activates the app at launch by default, which would take
+        // keyboard focus from Keynote, even mid-slideshow. The bar is still
+        // shown by `orderFrontRegardless` in `pin_to_bottom`.
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_activate_ignoring_other_apps(false);
+        })),
         ..Default::default()
     };
 
