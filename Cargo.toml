@@ -2,9 +2,12 @@
 name = "tortoise-and-hare"
 version = "0.1.0"
 edition = "2024"
-description = "Full-screen-safe Keynote pacing timer for macOS: a tortoise for the clock, a hare for your slides"
+description = "A pacing bar for slide talks: a tortoise for the clock, a hare for your slides"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/xavierforge/tortoise-and-hare"
+readme = "README.md"
+keywords = ["keynote", "presentation", "timer", "slides", "macos"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"

@@ -1,4 +1,5 @@
-//! Tortoise & Hare: a click-through pacing bar for Keynote talks on macOS.
+//! Tortoise & Hare: a click-through pacing bar for slide talks. Only Keynote
+//! on macOS is supported today.
 //!
 //! The tortoise walks the planned total time; the hare jumps to wherever your
 //! current slide should be. Keep the tortoise inside the hare's window.
@@ -22,8 +23,10 @@ use crate::config::{ResumePolicy, Schedule, StartPolicy};
 use crate::keynote::{Deck, DeckQuery, Poller};
 use crate::timer::{StartGate, Timer};
 
+/// A pacing bar for slide talks: a tortoise for the clock, a hare for your
+/// slides. Only Keynote on macOS is supported today.
 #[derive(Parser, Debug)]
-#[command(name = "tortoise-and-hare", version, about)]
+#[command(name = "tortoise-and-hare", version)]
 struct Cli {
     /// TOML schedule with per-slide seconds. Without it the schedule is read
     /// from the presenter notes of the deck open in Keynote.
