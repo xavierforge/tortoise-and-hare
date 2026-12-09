@@ -1,8 +1,8 @@
 # Tortoise & Hare
 
-A click-through pacing bar for Keynote talks on macOS. It sits across the
-bottom of a screen, above Keynote's full-screen slideshow and presenter
-display, and shows two runners on one track:
+A click-through pacing bar for slide talks. It sits across the bottom of a
+screen, above Keynote's full-screen slideshow and presenter display, and shows
+two runners on one track:
 
 - **Tortoise**: the wall clock. Moves steadily from left to right at
   `elapsed / total planned time`.
@@ -18,17 +18,47 @@ Nothing is driven by keyboard hooks. A background thread asks Keynote every
 animations within a slide do not move the hare, and jumping back or forward
 snaps it to the right place immediately.
 
-## Quick start
+## Status and requirements
 
-1. Optionally put `[talk 30m]` in slide 1's presenter notes (or pass
-   `--minutes 30`).
-2. Open the deck in Keynote and run the bar, in either order:
+- **macOS and Keynote only, today.** Other presentation apps and Linux are
+  planned but not implemented.
+- **A Rust toolchain** to build it: a recent stable release, for example from
+  [rustup](https://rustup.rs).
+- **Automation permission.** The first time you run it, macOS will ask to
+  allow the program to control Keynote (Automation permission). Approve it, or
+  the poller will report an error in the bar's status line.
+- **Labels are in Traditional Chinese** for now (for example "翻頁後開始計時"
+  and "重設").
+
+## Install
 
 ```sh
-cargo run --release                  # bar on the main display
-cargo run --release -- --screen 1    # bar on the external display
-cargo run --release -- --plan        # print the planned schedule and exit
+cargo install --git https://github.com/xavierforge/tortoise-and-hare
 ```
+
+Or from a clone of this repository:
+
+```sh
+cargo install --path .
+```
+
+Either way the binary is called `tortoise-and-hare`.
+
+## Quick start
+
+Before the talk, optionally put `[talk 30m]` in any slide's presenter notes
+(or pass `--minutes 30`), and time tags like `[2m]` on slides that need their
+own time (see [Time tags](#time-tags-in-presenter-notes)). Then:
+
+1. **Open the deck in Keynote and start the bar**, in either order:
+   `tortoise-and-hare` (or `tortoise-and-hare --screen 1` for the external
+   display).
+2. **Enter play mode and wait on the cover slide.** The clock is held: the
+   bar shows "翻頁後開始計時" and the tortoise does not move yet.
+3. **Advance to the next slide** when you start talking. The clock starts.
+
+If you speak over your cover slide, duplicate it: the first copy is the waiting
+slide, and you press next when you start talking.
 
 If Keynote is not running or has no open document yet, the bar prints
 "Waiting for a Keynote deck: open your presentation (Ctrl+C to quit)" and
@@ -90,19 +120,31 @@ come from the flags below or their defaults.
 ## Running
 
 ```sh
-cargo run --release -- --config slides.toml            # schedule from a file
-cargo run --release -- --minutes 25 --plan             # check a plan for 25 minutes
-cargo run --release -- --list-screens                  # see what is attached
-cargo run --release -- --check                         # one Keynote query, then exit
+tortoise-and-hare                          # bar on the main display
+tortoise-and-hare --screen 1               # bar on the external display
+tortoise-and-hare --plan                   # print the planned schedule and exit
+tortoise-and-hare --minutes 25 --plan      # check a plan for 25 minutes
+tortoise-and-hare --config slides.toml     # schedule from a file
+tortoise-and-hare --list-screens           # see what is attached
+tortoise-and-hare --check                  # one Keynote query, then exit
 ```
 
-Flags: `--height <points>` (default 72), `--poll-ms <ms>` (default 500),
-`--minutes <N>` (talk length, fractions allowed), `--plan` (print the schedule
-and exit), `--on-resume continue|reset` and `--start-on advance|play` override
-the file or the defaults, `--start-slide N` starts the clock at slide N's
-planned start (for rehearsing from the middle of the deck; start the Keynote
-slideshow from that same slide), `--no-buttons` hides the reset button and
-keeps the whole bar click-through.
+| Flag | Meaning |
+| --- | --- |
+| `--config <file>` | Read the schedule from a TOML file instead of the presenter notes |
+| `--minutes <N>` | Planned talk length in minutes, fractions allowed; overrides `[talk ...]`, not allowed with `--config` |
+| `--screen <N>` | Display to draw on: 0 = main (default), 1 = the first external display, and so on |
+| `--height <points>` | Height of the bar (default 72) |
+| `--poll-ms <ms>` | How often to ask Keynote for its state (default 500) |
+| `--on-resume continue\|reset` | Override the file's or the default `on_resume` |
+| `--start-on advance\|play` | Override the file's or the default `start_on` |
+| `--start-slide <N>` | Start the clock at slide N's planned start, for rehearsing from the middle of the deck; start the Keynote slideshow from that same slide |
+| `--no-buttons` | Hide the reset button and keep the whole bar click-through |
+| `--plan` | Print the resolved schedule and exit |
+| `--list-screens` | Print the attached displays and exit |
+| `--check` | Query Keynote once, print the result, and exit |
+
+## When the clock starts and stops
 
 By default (`start_on = "advance"`) the timer waits while you sit on the slide
 the slideshow started on, so you can enter play mode early; the bar shows
@@ -112,8 +154,6 @@ time, so both runners line up when the clock starts. With `start_on = "play"`
 the timer starts the moment Keynote begins playing. Either way it pauses when
 the slideshow is exited, and either continues or resets on the next play
 depending on `on_resume` (a reset waits on the slide it restarts on again).
-If you speak over your cover slide, duplicate it: the first copy is the waiting
-slide, and you press next when you start talking.
 
 ## Reset button
 
@@ -131,9 +171,6 @@ clicks there still reach Keynote. Clicking the button does not take keyboard
 focus from Keynote, so a clicker keeps advancing slides. Pass `--no-buttons`
 for a bar with no button at all.
 
-The first time you run it, macOS will ask to allow the program to control
-Keynote (Automation permission). Approve it, or the poller will report an error
-in the bar's status line.
 
 ## How it is built
 
