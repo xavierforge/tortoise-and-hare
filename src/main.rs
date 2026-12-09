@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::config::{ResumePolicy, Schedule, StartPolicy};
-use crate::keynote::{DeckQuery, Poller};
+use crate::keynote::{Deck, DeckQuery, Poller};
 use crate::timer::{StartGate, Timer};
 
 #[derive(Parser, Debug)]
@@ -186,17 +186,17 @@ fn from_config(cli: &Cli, path: &Path) -> Result<Loaded> {
     })
 }
 
-/// No `--config`: plan from the open deck's presenter notes.
+/// No `--config`: plan from the open deck's presenter notes. `--plan` needs
+/// the deck now; opening the bar waits until one is open.
 fn from_deck(cli: &Cli) -> Result<Loaded> {
-    let deck = match keynote::query_deck() {
-        Ok(DeckQuery::Deck(deck)) => deck,
-        Ok(DeckQuery::NotRunning) => {
-            bail!("Keynote is not running: open the deck in Keynote first, or pass --config <file>")
-        }
-        Ok(DeckQuery::NoDocument) => {
-            bail!("Keynote has no open document: open the deck first, or pass --config <file>")
-        }
-        Err(e) => bail!("reading the deck from Keynote: {e}"),
+    let (deck, waited) = if cli.plan {
+        (deck_now(keynote::query_deck())?, false)
+    } else {
+        wait_for_deck(
+            keynote::query_deck,
+            || eprintln!("Waiting for a Keynote deck: open your presentation (Ctrl+C to quit)"),
+            || std::thread::sleep(Duration::from_secs(1)),
+        )?
     };
     let flag_total = match cli.minutes {
         None => None,
@@ -208,7 +208,7 @@ fn from_deck(cli: &Cli) -> Result<Loaded> {
     check_start_slide(cli, deck.slides.len())?;
     let waiting = (start_on == StartPolicy::Advance).then(|| cli.start_slide.unwrap_or(1) - 1);
 
-    let plan = notes::allocate(&deck.slides, waiting, flag_total, ask_minutes)?;
+    let plan = notes::allocate(&deck.slides, waiting, flag_total, || ask_minutes(waited))?;
     for message in &plan.messages {
         eprintln!("{message}");
     }
@@ -223,11 +223,51 @@ fn from_deck(cli: &Cli) -> Result<Loaded> {
     })
 }
 
-/// Ask for the talk length on the terminal, in seconds.
-fn ask_minutes() -> Result<f64> {
+/// The deck as one query found it, or why there is none.
+fn deck_now(query: Result<DeckQuery, String>) -> Result<Deck> {
+    match query {
+        Ok(DeckQuery::Deck(deck)) => Ok(deck),
+        Ok(DeckQuery::NotRunning) => {
+            bail!("Keynote is not running: open the deck in Keynote first, or pass --config <file>")
+        }
+        Ok(DeckQuery::NoDocument) => {
+            bail!("Keynote has no open document: open the deck first, or pass --config <file>")
+        }
+        Err(e) => bail!("reading the deck from Keynote: {e}"),
+    }
+}
+
+/// Query until a deck is open, calling `announce` once before the first
+/// wait and `sleep` between queries. Keynote not running or without a
+/// document is waited out; any other query error ends the wait. Returns the
+/// deck and whether it had to wait.
+fn wait_for_deck(
+    mut query: impl FnMut() -> Result<DeckQuery, String>,
+    announce: impl FnOnce(),
+    mut sleep: impl FnMut(),
+) -> Result<(Deck, bool)> {
+    let mut announce = Some(announce);
+    loop {
+        match query() {
+            Ok(DeckQuery::NotRunning | DeckQuery::NoDocument) => {}
+            other => return deck_now(other).map(|deck| (deck, announce.is_none())),
+        }
+        if let Some(announce) = announce.take() {
+            announce();
+        }
+        sleep();
+    }
+}
+
+/// Ask for the talk length on the terminal, in seconds. After waiting for
+/// the deck, ring the bell first: the speaker is probably looking at Keynote.
+fn ask_minutes(waited: bool) -> Result<f64> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         bail!("no talk length: add [talk 30m] to a slide's presenter notes, or pass --minutes <N>");
+    }
+    if waited {
+        eprint!("\x07");
     }
     eprint!("Planned talk length in minutes: ");
     std::io::stderr().flush()?;
@@ -343,4 +383,67 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn run(_cli: Cli, _schedule: Schedule, _offset: Duration) -> Result<()> {
     bail!("this tool drives Keynote and only runs on macOS")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::keynote::DeckSlide;
+
+    fn deck() -> Deck {
+        Deck {
+            name: "Talk".into(),
+            slides: vec![DeckSlide {
+                notes: "[talk 10m]".into(),
+                skipped: false,
+            }],
+        }
+    }
+
+    /// Run `wait_for_deck` over scripted replies; returns its result, how
+    /// often it announced, and how often it slept.
+    fn wait_over(replies: Vec<Result<DeckQuery, String>>) -> (Result<(Deck, bool)>, usize, usize) {
+        let mut replies = VecDeque::from(replies);
+        let announced = Cell::new(0);
+        let slept = Cell::new(0);
+        let result = wait_for_deck(
+            || replies.pop_front().expect("queried past the script"),
+            || announced.set(announced.get() + 1),
+            || slept.set(slept.get() + 1),
+        );
+        (result, announced.get(), slept.get())
+    }
+
+    #[test]
+    fn deck_open_at_once_does_not_wait() {
+        let (result, announced, slept) = wait_over(vec![Ok(DeckQuery::Deck(deck()))]);
+        assert_eq!(result.unwrap(), (deck(), false));
+        assert_eq!((announced, slept), (0, 0));
+    }
+
+    #[test]
+    fn waits_through_keynote_starting_up() {
+        let (result, announced, slept) = wait_over(vec![
+            Ok(DeckQuery::NotRunning),
+            Ok(DeckQuery::NotRunning),
+            Ok(DeckQuery::NoDocument),
+            Ok(DeckQuery::Deck(deck())),
+        ]);
+        assert_eq!(result.unwrap(), (deck(), true));
+        assert_eq!((announced, slept), (1, 3));
+    }
+
+    #[test]
+    fn query_errors_end_the_wait() {
+        let (result, announced, slept) = wait_over(vec![
+            Ok(DeckQuery::NoDocument),
+            Err("osascript failed: not authorized".into()),
+        ]);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("not authorized"), "{err}");
+        assert_eq!((announced, slept), (1, 1));
+    }
 }

@@ -20,10 +20,9 @@ snaps it to the right place immediately.
 
 ## Quick start
 
-1. Open the deck in Keynote.
-2. Optionally put `[talk 30m]` in slide 1's presenter notes (or pass
+1. Optionally put `[talk 30m]` in slide 1's presenter notes (or pass
    `--minutes 30`).
-3. Run it:
+2. Open the deck in Keynote and run the bar, in either order:
 
 ```sh
 cargo run --release                  # bar on the main display
@@ -31,10 +30,16 @@ cargo run --release -- --screen 1    # bar on the external display
 cargo run --release -- --plan        # print the planned schedule and exit
 ```
 
+If Keynote is not running or has no open document yet, the bar prints
+"Waiting for a Keynote deck: open your presentation (Ctrl+C to quit)" and
+checks again about once a second; it never launches Keynote itself. `--plan`
+and `--check` do not wait: they report the missing deck and exit.
+
 The schedule is read once at startup from the front document's presenter
 notes, so the timings live inside the deck and follow slides when you reorder,
 duplicate or delete them. If no total is found and some slides are untagged,
-it asks "Planned talk length in minutes: " on the terminal.
+it asks "Planned talk length in minutes: " on the terminal (with a bell if it
+had to wait for the deck).
 
 ## Time tags in presenter notes
 
