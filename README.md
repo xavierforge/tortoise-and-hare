@@ -1,5 +1,7 @@
 # Tortoise & Hare
 
+![The bar during a one-minute demo talk: waiting on the cover, starting on the first advance, counting down, falling behind, skipping ahead, catching up and resetting](docs/demo.gif)
+
 A click-through pacing bar for slide talks. It sits across the bottom of a
 screen, above Keynote's full-screen slideshow and presenter display, and shows
 two runners on one track:
