@@ -20,6 +20,18 @@ pub struct Prefs {
     pub tortoise: RunnerPrefs,
     #[serde(default)]
     pub hare: RunnerPrefs,
+    #[serde(default)]
+    pub keys: KeyPrefs,
+}
+
+/// The `[keys]` section.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyPrefs {
+    /// The reset shortcut as written, like `ctrl+alt+r`; `""` or `"none"`
+    /// turns it off. Parsed by `shortcut::Shortcut::parse`.
+    #[serde(default)]
+    pub reset: Option<String>,
 }
 
 /// One runner's section, `[tortoise]` or `[hare]`.
@@ -121,6 +133,19 @@ mod tests {
         assert!(Prefs::from_toml("[tortoise]\nimg = \"a.gif\"").is_err());
         assert!(Prefs::from_toml("[snail]\nimage = \"a.gif\"").is_err());
         assert!(Prefs::from_toml("theme = \"dark\"").is_err());
+        assert!(Prefs::from_toml("[keys]\npause = \"ctrl+p\"").is_err());
+    }
+
+    #[test]
+    fn keys_section_keeps_the_reset_text() {
+        let p = Prefs::from_toml("[keys]\nreset = \"cmd+shift+r\"").unwrap();
+        assert_eq!(p.keys.reset.as_deref(), Some("cmd+shift+r"));
+        let off = Prefs::from_toml("[keys]\nreset = \"\"").unwrap();
+        assert_eq!(off.keys.reset.as_deref(), Some(""));
+        // Without the section or the key, nothing is set here.
+        assert_eq!(Prefs::from_toml("[keys]").unwrap().keys.reset, None);
+        assert_eq!(Prefs::from_toml("").unwrap().keys, KeyPrefs::default());
+        assert!(Prefs::from_toml("[keys]\nreset = 1").is_err());
     }
 
     #[test]

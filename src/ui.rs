@@ -5,6 +5,7 @@
 //!   with the slide's planned time window highlighted on the track.
 //! * On schedule means the tortoise is inside the hare's highlighted window.
 
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -266,6 +267,38 @@ impl Confirm {
     }
 }
 
+/// What one press of the reset button or the reset key did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetPress {
+    /// The clock has not started: nothing to reset.
+    Ignored,
+    /// First press: waiting for a second one within [`CONFIRM_WINDOW`].
+    Armed,
+    /// Second press in time: reset the clock.
+    Reset,
+}
+
+/// Decide what a press does. The button and the key share `confirm`, so a
+/// click followed by the key (or the other way round) also confirms. Only
+/// acts once the clock has started (running or paused).
+pub fn reset_press(phase: Phase, confirm: &mut Confirm, now: Instant) -> ResetPress {
+    if phase == Phase::Idle {
+        ResetPress::Ignored
+    } else if confirm.click(now) {
+        ResetPress::Reset
+    } else {
+        ResetPress::Armed
+    }
+}
+
+/// A registered global reset shortcut.
+pub struct ResetKey {
+    /// Display form for the status line, like `⌃⌥R`.
+    pub label: String,
+    /// One message per key-down.
+    pub presses: Receiver<()>,
+}
+
 /// The button's state for one frame, for drawing. Present whenever buttons
 /// are enabled, so its slot stays reserved while it is hidden.
 struct ResetButton {
@@ -289,6 +322,8 @@ pub struct App {
     /// None with `--no-buttons`: fully click-through, no reset button.
     host: Option<Box<dyn Host>>,
     reset_confirm: Confirm,
+    /// None when the shortcut is off or could not be registered.
+    reset_key: Option<ResetKey>,
     /// Whether the window currently takes clicks (cursor over the button).
     clickable: bool,
     /// Set by a press on the button until focus has been handed back.
@@ -340,6 +375,7 @@ impl App {
             poller,
             host,
             reset_confirm: Confirm::default(),
+            reset_key: None,
             clickable: false,
             focus_return_due: None,
             last_observed: None,
@@ -349,6 +385,12 @@ impl App {
             flash_started: None,
             runners,
         }
+    }
+
+    /// Listen to a registered reset shortcut.
+    pub fn with_reset_key(mut self, key: Option<ResetKey>) -> Self {
+        self.reset_key = key;
+        self
     }
 
     fn ingest(&mut self, now: Instant) {
@@ -406,6 +448,19 @@ impl App {
         }
     }
 
+    /// Act on reset key presses since the last frame.
+    fn reset_hotkey(&mut self, now: Instant) {
+        let Some(key) = &self.reset_key else {
+            return;
+        };
+        let presses = key.presses.try_iter().count();
+        for _ in 0..presses {
+            if reset_press(self.timer.phase(), &mut self.reset_confirm, now) == ResetPress::Reset {
+                self.reset_clock(now);
+            }
+        }
+    }
+
     /// Handle the reset button for this frame: decide whether the window
     /// takes clicks, act on a press, and hand focus back after one.
     fn reset_button(&mut self, ui: &egui::Ui, now: Instant) -> Option<ResetButton> {
@@ -425,7 +480,7 @@ impl App {
         });
         if visible && pressed {
             self.focus_return_due = Some(now + FOCUS_RETURN_TIMEOUT);
-            if self.reset_confirm.click(now) {
+            if reset_press(self.timer.phase(), &mut self.reset_confirm, now) == ResetPress::Reset {
                 self.reset_clock(now);
             }
         }
@@ -440,20 +495,24 @@ impl App {
         }
 
         // The press may have reset the clock to idle, which hides the button.
-        let visible = self.timer.phase() != Phase::Idle;
-        if !visible {
-            self.reset_confirm.cancel();
-        }
         Some(ResetButton {
             rect,
-            visible,
+            visible: self.timer.phase() != Phase::Idle,
             armed: self.reset_confirm.armed(now),
             hovered,
         })
     }
 
-    fn status_line(&self) -> Option<(String, Color32)> {
+    /// The bottom line: Keynote trouble and the slide count warning first,
+    /// then the reset key hint while a reset is armed, then the waiting note.
+    fn status_line(&self, now: Instant) -> Option<(String, Color32)> {
         let snap = self.last_snapshot.as_ref()?;
+        let hint = match &self.reset_key {
+            Some(key) if self.reset_confirm.armed(now) => {
+                Some(format!("再按一次 {} 重設", key.label))
+            }
+            _ => None,
+        };
         match &snap.status {
             Err(e) => Some((format!("Keynote 查詢失敗: {e}"), palette::BEHIND)),
             Ok(KeynoteStatus::NotRunning) => Some(("Keynote 未啟動".into(), palette::MUTED)),
@@ -468,6 +527,7 @@ impl App {
                     palette::WARN,
                 ))
             }
+            Ok(_) if hint.is_some() => hint.map(|text| (text, palette::WARN)),
             Ok(_) if self.gate.waiting() => Some(("翻頁後開始計時".into(), palette::MUTED)),
             Ok(_) => None,
         }
@@ -504,9 +564,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         self.ingest(now);
+        self.reset_hotkey(now);
+        // Nothing to confirm once the clock is back to idle, however that
+        // happened (a reset, or Keynote restarting under on_resume = reset).
+        if self.timer.phase() == Phase::Idle {
+            self.reset_confirm.cancel();
+        }
         let reset = self.reset_button(ui, now);
         let pacing = Pacing::compute(&self.schedule, &self.timer, self.last_slide, now);
-        let status = self.status_line();
+        let status = self.status_line(now);
 
         let show_legend = now < self.legend_until;
         self.flash_started = match (pacing.countdown, self.flash_started) {
@@ -530,7 +596,8 @@ impl eframe::App for App {
 
         // Smooth tortoise motion; the poller also wakes us on each new snapshot.
         // This also keeps the cursor check over the reset button within a
-        // frame, and lets an unconfirmed reset revert on time.
+        // frame, picks up reset key presses, and lets an unconfirmed reset
+        // revert on time.
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
@@ -1024,6 +1091,73 @@ mod tests {
     }
 
     #[test]
+    fn reset_press_is_ignored_while_idle() {
+        let t0 = Instant::now();
+        let mut c = Confirm::default();
+        assert_eq!(reset_press(Phase::Idle, &mut c, t0), ResetPress::Ignored);
+        assert!(!c.armed(t0), "an ignored press does not arm");
+        assert_eq!(
+            reset_press(Phase::Idle, &mut c, t0 + Duration::from_secs(1)),
+            ResetPress::Ignored
+        );
+    }
+
+    #[test]
+    fn reset_press_arms_then_resets_within_the_window() {
+        let t0 = Instant::now();
+        for phase in [Phase::Running, Phase::Paused] {
+            let mut c = Confirm::default();
+            assert_eq!(reset_press(phase, &mut c, t0), ResetPress::Armed);
+            assert!(c.armed(t0 + Duration::from_secs(1)));
+            assert_eq!(
+                reset_press(phase, &mut c, t0 + Duration::from_millis(2900)),
+                ResetPress::Reset
+            );
+            assert!(!c.armed(t0 + Duration::from_millis(2950)));
+        }
+    }
+
+    #[test]
+    fn reset_press_after_the_window_arms_again() {
+        let t0 = Instant::now();
+        let mut c = Confirm::default();
+        assert_eq!(reset_press(Phase::Running, &mut c, t0), ResetPress::Armed);
+        let late = t0 + CONFIRM_WINDOW;
+        assert_eq!(reset_press(Phase::Running, &mut c, late), ResetPress::Armed);
+        assert_eq!(
+            reset_press(Phase::Running, &mut c, late + Duration::from_secs(2)),
+            ResetPress::Reset
+        );
+    }
+
+    #[test]
+    fn click_then_key_and_key_then_click_complete_the_reset() {
+        let t0 = Instant::now();
+        // The button and the key both press through `reset_press` on the
+        // app's one `Confirm`: whichever comes first arms, the other confirms.
+        let (click, key) = (t0, t0 + Duration::from_secs(1));
+        let mut shared = Confirm::default();
+        assert_eq!(
+            reset_press(Phase::Running, &mut shared, click),
+            ResetPress::Armed
+        );
+        assert_eq!(
+            reset_press(Phase::Running, &mut shared, key),
+            ResetPress::Reset
+        );
+        let (key, click) = (t0, t0 + Duration::from_secs(2));
+        let mut shared = Confirm::default();
+        assert_eq!(
+            reset_press(Phase::Paused, &mut shared, key),
+            ResetPress::Armed
+        );
+        assert_eq!(
+            reset_press(Phase::Paused, &mut shared, click),
+            ResetPress::Reset
+        );
+    }
+
+    #[test]
     fn window_point_flips_y_on_the_main_screen() {
         // A 72 pt bar along the bottom of a 1440x900 main screen.
         let frame = (0.0, 0.0, 72.0);
@@ -1120,7 +1254,7 @@ mod font_tests {
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計重設確定？，簡報數已變動原現請工具（）🐢🐇●";
+        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計重設確定？，簡報數已變動原現請工具（）再按一次⌃⌥⇧⌘R🐢🐇●";
         let font = egui::FontId::proportional(20.0);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.fonts_mut(|f| {

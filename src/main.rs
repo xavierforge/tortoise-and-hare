@@ -10,6 +10,7 @@ mod keynote;
 mod macos;
 mod notes;
 mod prefs;
+mod shortcut;
 mod sprite;
 mod timer;
 mod ui;
@@ -24,6 +25,7 @@ use clap::Parser;
 use crate::config::{ResumePolicy, Schedule, StartPolicy};
 use crate::keynote::{Deck, DeckQuery, Poller};
 use crate::prefs::Prefs;
+use crate::shortcut::Shortcut;
 use crate::sprite::Sprite;
 use crate::timer::{StartGate, Timer};
 
@@ -87,6 +89,12 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     hare: Option<PathBuf>,
 
+    /// Global shortcut that resets the clock (press twice within 3 s), like
+    /// `ctrl+alt+r`; overrides the user config's `[keys] reset`. `none`
+    /// turns it off.
+    #[arg(long, value_name = "SHORTCUT")]
+    reset_key: Option<String>,
+
     /// Print the attached displays and exit.
     #[arg(long)]
     list_screens: bool,
@@ -115,8 +123,8 @@ fn main() -> Result<()> {
         return list_screens();
     }
 
-    // Before waiting on Keynote, so a bad image stops us at once.
-    let runners = load_runners(&cli)?;
+    // Before waiting on Keynote, so a bad image or key stops us at once.
+    let setup = load_user_setup(&cli)?;
 
     let first_slide = cli.start_slide.unwrap_or(1);
     let loaded = match &cli.config {
@@ -133,7 +141,7 @@ fn main() -> Result<()> {
             &loaded.source,
             &loaded.total_from,
         );
-        runners.print();
+        setup.print();
         return Ok(());
     }
 
@@ -142,7 +150,7 @@ fn main() -> Result<()> {
         StartPolicy::Play => String::new(),
     };
     eprintln!(
-        "{}: {} slides, {} total ({}), on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide})",
+        "{}: {} slides, {} total ({}), on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide}), reset key {}",
         loaded.source,
         schedule.slide_count(),
         ui::fmt_clock(schedule.total),
@@ -150,20 +158,23 @@ fn main() -> Result<()> {
         schedule.on_resume,
         schedule.start_on,
         ui::fmt_clock(offset.as_secs_f64()),
+        shortcut::describe(setup.reset_key),
     );
 
-    run(cli, schedule, offset, runners)
+    run(cli, schedule, offset, setup)
 }
 
-/// The runner images for this run and where they came from.
-struct RunnerImages {
+/// The runner images and reset key for this run, and where they came from.
+struct UserSetup {
     /// The user config path looked at, and whether it existed.
     config: Option<(PathBuf, bool)>,
     tortoise: Option<(PathBuf, Sprite)>,
     hare: Option<(PathBuf, Sprite)>,
+    /// None when turned off.
+    reset_key: Option<Shortcut>,
 }
 
-impl RunnerImages {
+impl UserSetup {
     fn print(&self) {
         match &self.config {
             Some((path, true)) => println!("user config: {}", path.display()),
@@ -185,11 +196,34 @@ impl RunnerImages {
                 ),
             }
         }
+        println!("reset key: {}", shortcut::describe(self.reset_key));
     }
 }
 
-/// Read the user config and decode the runner images it or the flags name.
-fn load_runners(cli: &Cli) -> Result<RunnerImages> {
+/// The reset key from `--reset-key`, else the user config, else the
+/// default. A bad value is an error naming where it came from.
+fn resolve_reset_key(
+    flag: Option<&str>,
+    config: Option<&str>,
+    path: &Path,
+) -> Result<Option<Shortcut>> {
+    match (flag, config) {
+        (Some(raw), _) => {
+            Shortcut::parse(raw).map_err(|e| anyhow::anyhow!("--reset-key {raw:?}: {e}"))
+        }
+        (None, Some(raw)) => Shortcut::parse(raw).map_err(|e| {
+            anyhow::anyhow!(
+                "user config {}: [keys] reset = {raw:?}: {e}",
+                path.display()
+            )
+        }),
+        (None, None) => Ok(Shortcut::parse(shortcut::DEFAULT_RESET).expect("valid default")),
+    }
+}
+
+/// Read the user config and decode the runner images and reset key it or
+/// the flags name.
+fn load_user_setup(cli: &Cli) -> Result<UserSetup> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let path = prefs::config_path(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -205,6 +239,11 @@ fn load_runners(cli: &Cli) -> Result<RunnerImages> {
         .as_ref()
         .and_then(|(p, _)| p.parent())
         .unwrap_or(Path::new("."));
+    let reset_key = resolve_reset_key(
+        cli.reset_key.as_deref(),
+        prefs.keys.reset.as_deref(),
+        config.as_ref().map_or(Path::new(""), |(p, _)| p),
+    )?;
     let home = home.map(PathBuf::from);
     let runner = |name: &str, flag: &Option<PathBuf>, p: &prefs::RunnerPrefs| -> Result<_> {
         let path = match (flag, &p.image) {
@@ -215,9 +254,10 @@ fn load_runners(cli: &Cli) -> Result<RunnerImages> {
         let sprite = Sprite::load(name, &path, p.flip)?;
         Ok(Some((path, sprite)))
     };
-    Ok(RunnerImages {
+    Ok(UserSetup {
         tortoise: runner("tortoise", &cli.tortoise, &prefs.tortoise)?,
         hare: runner("hare", &cli.hare, &prefs.hare)?,
+        reset_key,
         config,
     })
 }
@@ -401,7 +441,7 @@ fn list_screens() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn run(cli: Cli, schedule: Schedule, offset: Duration, runners: RunnerImages) -> Result<()> {
+fn run(cli: Cli, schedule: Schedule, offset: Duration, setup: UserSetup) -> Result<()> {
     use objc2::MainThreadMarker;
 
     let mtm = MainThreadMarker::new().context("must start on the main thread")?;
@@ -468,21 +508,30 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration, runners: RunnerImages) ->
                 image.map(|(_, sprite)| ui::Art::upload(&cc.egui_ctx, name, sprite))
             };
             let runners = ui::Runners {
-                tortoise: art("tortoise", runners.tortoise),
-                hare: art("hare", runners.hare),
+                tortoise: art("tortoise", setup.tortoise),
+                hare: art("hare", setup.hare),
             };
+            let reset_key = setup.reset_key.and_then(|shortcut| {
+                let ctx = cc.egui_ctx.clone();
+                let presses = macos::register_reset_key(shortcut, move || ctx.request_repaint())?;
+                Some(ui::ResetKey {
+                    label: shortcut.to_string(),
+                    presses,
+                })
+            });
             let ctx = cc.egui_ctx.clone();
             let poller = Poller::spawn(poll, move || ctx.request_repaint());
-            Ok(Box::new(ui::App::new(
-                schedule, source, timer, gate, poller, host, runners,
-            )))
+            Ok(Box::new(
+                ui::App::new(schedule, source, timer, gate, poller, host, runners)
+                    .with_reset_key(reset_key),
+            ))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run(_cli: Cli, _schedule: Schedule, _offset: Duration, _runners: RunnerImages) -> Result<()> {
+fn run(_cli: Cli, _schedule: Schedule, _offset: Duration, _setup: UserSetup) -> Result<()> {
     bail!("this tool drives Keynote and only runs on macOS")
 }
 
@@ -516,6 +565,32 @@ mod tests {
             || slept.set(slept.get() + 1),
         );
         (result, announced.get(), slept.get())
+    }
+
+    #[test]
+    fn reset_key_flag_beats_config_beats_default() {
+        let path = Path::new("/home/me/.config/tortoise-and-hare/config.toml");
+        let shown =
+            |flag, config| shortcut::describe(resolve_reset_key(flag, config, path).unwrap());
+        assert_eq!(shown(None, None), "⌃⌥R");
+        assert_eq!(shown(None, Some("cmd+shift+r")), "⇧⌘R");
+        assert_eq!(shown(Some("ctrl+1"), Some("cmd+shift+r")), "⌃1");
+        assert_eq!(shown(Some("none"), None), "off");
+        assert_eq!(shown(None, Some("")), "off");
+    }
+
+    #[test]
+    fn bad_reset_key_names_its_source() {
+        let path = Path::new("/home/me/.config/tortoise-and-hare/config.toml");
+        let err = resolve_reset_key(None, Some("ctrl+f5"), path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("\"ctrl+f5\""), "{err}");
+        let err = resolve_reset_key(Some("r"), None, path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--reset-key \"r\""), "{err}");
     }
 
     #[test]

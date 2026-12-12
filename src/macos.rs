@@ -2,9 +2,14 @@
 //! Keynote's full-screen slideshow, let it live on every Space, make it
 //! click-through, hide it from the Dock, and pin it to a screen's bottom edge.
 //! Also turns the window into a panel that never takes focus, and reports the
-//! cursor so the bar can accept clicks only over its button.
+//! cursor so the bar can accept clicks only over its button, and registers
+//! the global reset key.
+
+use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Result, anyhow};
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{ClassType, MainThreadMarker, sel};
@@ -15,6 +20,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::shortcut::Shortcut;
 
 /// Geometry of one attached display, in AppKit points (origin bottom-left).
 #[derive(Debug, Clone, Copy)]
@@ -175,4 +182,57 @@ impl crate::ui::Host for Host {
         }
         true
     }
+}
+
+/// Register `shortcut` system-wide with Carbon `RegisterEventHotKey` (through
+/// `global-hotkey`), which needs no Accessibility or Input Monitoring
+/// permission and keeps the key from reaching Keynote. Call on the main
+/// thread once the event loop exists. Each key-down sends one message on the
+/// returned channel and calls `wake`. If the system refuses the key, prints a
+/// warning and returns None.
+pub fn register_reset_key(
+    shortcut: Shortcut,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> Option<Receiver<()>> {
+    let spec = format!(
+        "{}{}{}{}{}",
+        if shortcut.ctrl { "control+" } else { "" },
+        if shortcut.alt { "alt+" } else { "" },
+        if shortcut.shift { "shift+" } else { "" },
+        if shortcut.cmd { "super+" } else { "" },
+        shortcut.key,
+    );
+    let hotkey: HotKey = spec
+        .parse()
+        .expect("a parsed Shortcut is always a valid hotkey");
+    let manager = match GlobalHotKeyManager::new() {
+        Ok(manager) => manager,
+        Err(e) => {
+            eprintln!("could not set up the reset key {shortcut}: {e}; continuing without it");
+            return None;
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    let id = hotkey.id();
+    // Carbon calls this on the main thread, from the event loop.
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        if event.id == id && event.state == HotKeyState::Pressed {
+            let _ = tx.send(());
+            wake();
+        }
+    }));
+    let refused = match manager.register(hotkey) {
+        Ok(()) => None,
+        Err(global_hotkey::Error::AlreadyRegistered(_)) => {
+            Some("another app already uses it".into())
+        }
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(why) = refused {
+        eprintln!("could not register the reset key {shortcut}: {why}; continuing without it");
+        return None;
+    }
+    // Dropping the manager would unregister the key; it lives as long as the bar.
+    Box::leak(Box::new(manager));
+    Some(rx)
 }

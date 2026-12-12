@@ -15,8 +15,9 @@ Keep the tortoise inside the hare's window and you are on schedule. The text
 on the right says whether you are ahead, on time (with seconds left on the
 current slide), or behind.
 
-Nothing is driven by keyboard hooks. A background thread asks Keynote every
-500 ms whether a slideshow is playing and which slide is up, so builds and
+Slide tracking is not driven by keyboard hooks. A background thread asks
+Keynote every 500 ms whether a slideshow is playing and which slide is up, so
+builds and
 animations within a slide do not move the hare, and jumping back or forward
 snaps it to the right place immediately.
 
@@ -141,7 +142,8 @@ tortoise-and-hare --check                  # one Keynote query, then exit
 | `--on-resume continue\|reset` | Override the file's or the default `on_resume` |
 | `--start-on advance\|play` | Override the file's or the default `start_on` |
 | `--start-slide <N>` | Start the clock at slide N's planned start, for rehearsing from the middle of the deck; start the Keynote slideshow from that same slide |
-| `--no-buttons` | Hide the reset button and keep the whole bar click-through |
+| `--no-buttons` | Hide the reset button and keep the whole bar click-through (the reset key still works) |
+| `--reset-key <shortcut>` | Reset key for this run, like `ctrl+alt+r`, overriding the user config; `none` turns it off (see [Reset key](#reset-key)) |
 | `--tortoise <file>`, `--hare <file>` | Draw that runner as a GIF or PNG for this run (see [Custom runners](#custom-runners)) |
 | `--plan` | Print the resolved schedule and exit |
 | `--list-screens` | Print the attached displays and exit |
@@ -173,6 +175,37 @@ Only the button takes clicks; the rest of the bar stays click-through, so
 clicks there still reach Keynote. Clicking the button does not take keyboard
 focus from Keynote, so a clicker keeps advancing slides. Pass `--no-buttons`
 for a bar with no button at all.
+
+## Reset key
+
+During a slideshow the mouse pointer is hidden, so the reset also has a
+keyboard shortcut: ⌃⌥R (`ctrl+alt+r`) by default. It works like the button and
+shares its confirmation: the first press arms the reset (the button turns into
+"確定重設？" and the bottom line says "再按一次 ⌃⌥R 重設"), and a second press
+within 3 seconds resets. A click and a key press also confirm each other, in
+either order. Before the clock has started the key does nothing. It also works
+with `--no-buttons`, where the bottom line is the only sign it is armed.
+
+The key is captured system-wide while the bar runs: Keynote and every other
+app stop seeing ⌃⌥R until the bar quits. It is registered as a global hotkey,
+which needs no extra macOS permission (no Accessibility or Input Monitoring).
+If another app already holds the same shortcut, the bar prints a warning and
+runs without it. Plain R is not a good choice: Keynote's presenter display uses
+it to reset its own timer.
+
+Change it in the user config (see [Custom runners](#custom-runners) for where
+that file lives), or for one run with `--reset-key <shortcut>`:
+
+```toml
+[keys]
+reset = "ctrl+alt+r"   # "" or "none" turns the shortcut off
+```
+
+A shortcut is modifiers and one letter or digit joined by `+`, in any case:
+`ctrl` (or `control`), `alt` (or `option`), `shift`, `cmd` (or `command`,
+`super`). It needs at least one of ctrl, alt or cmd. Any other value stops the
+program at startup with a message naming the value and where it came from.
+`--plan` prints it as `reset key: ⌃⌥R`, or `reset key: off`.
 
 ## Custom runners
 
@@ -208,9 +241,11 @@ first frame.
 Images are loaded at startup, so a missing file, a format other than GIF or
 PNG, a file over 20 MB, an animation over 500 frames or a user config with an
 unknown key stops the program before the bar opens. `--plan` loads them too
-and prints the user config it read and one line per runner, such as
+and prints the user config it read, one line per runner, such as
 `tortoise: /Users/me/Pictures/turtle.gif (24 frames, 128x96)` or
-`hare: emoji`, so you can check your setup without opening the bar.
+`hare: emoji`, and the reset key, so you can check your setup without opening
+the bar. The same file also sets the reset key, in a `[keys]` section (see
+[Reset key](#reset-key)).
 
 
 ## How it is built
@@ -229,6 +264,10 @@ and prints the user config it read and one line per runner, such as
   over the visible button. If a click activates the app anyway, activation is
   handed straight back to Keynote, and a line saying so is printed.
   `--no-buttons` skips all of this.
+- The reset key is a Carbon `RegisterEventHotKey` hotkey, through the
+  `global-hotkey` crate, registered once the window exists. The key-down
+  arrives on the main thread, is passed to the bar over a channel and wakes it
+  for a repaint.
 - `osascript` is run from a background thread; the UI thread only reads the
   latest snapshot.
 - Labels are in Traditional Chinese; eframe's `system_fonts` feature pulls the
@@ -245,7 +284,7 @@ and prints the user config it read and one line per runner, such as
 | Blue text / fill | On time: the clock is inside the slide's window; shows seconds left |
 | Red text / fill | Behind: the clock is past the slide's planned end |
 | Yellow bottom line | Warning, e.g. slide count differs from the schedule |
-| "重設" button | Reset the clock; click again on "確定重設？" within 3 s to confirm |
+| "重設" button | Reset the clock; click again on "確定重設？" within 3 s to confirm (or press ⌃⌥R twice) |
 | Grey | Idle, waiting for the first slide change, or Keynote not available |
 
 ## License
