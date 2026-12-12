@@ -140,6 +140,7 @@ tortoise-and-hare --check                  # one Keynote query, then exit
 | `--start-on advance\|play` | Override the file's or the default `start_on` |
 | `--start-slide <N>` | Start the clock at slide N's planned start, for rehearsing from the middle of the deck; start the Keynote slideshow from that same slide |
 | `--no-buttons` | Hide the reset button and keep the whole bar click-through |
+| `--tortoise <file>`, `--hare <file>` | Draw that runner as a GIF or PNG for this run (see [Custom runners](#custom-runners)) |
 | `--plan` | Print the resolved schedule and exit |
 | `--list-screens` | Print the attached displays and exit |
 | `--check` | Query Keynote once, print the result, and exit |
@@ -170,6 +171,44 @@ Only the button takes clicks; the rest of the bar stays click-through, so
 clicks there still reach Keynote. Clicking the button does not take keyboard
 focus from Keynote, so a clicker keeps advancing slides. Pass `--no-buttons`
 for a bar with no button at all.
+
+## Custom runners
+
+Either runner can be your own image instead of the emoji: an animated GIF, a
+still GIF or a PNG. Set it once in your user config, which applies to every
+talk (it is separate from the per-talk schedule file):
+`$XDG_CONFIG_HOME/tortoise-and-hare/config.toml`, or
+`~/.config/tortoise-and-hare/config.toml` when `XDG_CONFIG_HOME` is not set
+(also on macOS).
+
+```toml
+[tortoise]
+image = "~/Pictures/turtle.gif"   # GIF (animated or still) or PNG
+flip = false                      # optional: mirror it horizontally
+[hare]
+image = "hare.png"                # relative to this file's folder
+```
+
+Both sections and both keys are optional; a runner without an image keeps its
+emoji, and with no file at all the bar looks as usual. `--tortoise <file>` and
+`--hare <file>` replace the file's `image` for one run (relative to the current
+directory; `flip` still comes from the file).
+
+The image takes the emoji's place, and the legend shows it too. Transparent
+borders around the art are trimmed, and each image is scaled so its visible
+pixels cover about the same area as the other runner's, whatever its shape: a
+wide tortoise and a tall hare look the same size. Art drawn larger than its
+pixels stays crisp, so pixel art works well; 64x64 with a transparent
+background is plenty for the default bar height. Animations follow each frame's delay, but only while the clock is
+running: idle, waiting on the cover slide, or paused, both runners hold their
+first frame.
+
+Images are loaded at startup, so a missing file, a format other than GIF or
+PNG, a file over 20 MB, an animation over 500 frames or a user config with an
+unknown key stops the program before the bar opens. `--plan` loads them too
+and prints the user config it read and one line per runner, such as
+`tortoise: /Users/me/Pictures/turtle.gif (24 frames, 128x96)` or
+`hare: emoji`, so you can check your setup without opening the bar.
 
 
 ## How it is built

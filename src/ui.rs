@@ -8,11 +8,13 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, ViewportCommand, pos2, vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Stroke, TextureHandle,
+    TextureId, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
 };
 
 use crate::config::Schedule;
 use crate::keynote::{KeynoteStatus, Poller, Snapshot};
+use crate::sprite::{self, Sprite};
 use crate::timer::{Phase, StartGate, Timer};
 
 /// Everything the overlay needs to draw one frame, computed from the latest
@@ -133,6 +135,86 @@ pub fn slide_count_warning(source: Source, keynote: usize, schedule: usize) -> S
     }
 }
 
+/// A custom runner image, uploaded to egui once at startup.
+pub struct Art {
+    frames: Vec<TextureHandle>,
+    delays: Vec<Duration>,
+    aspect: f32,
+    coverage: f32,
+}
+
+impl Art {
+    pub fn upload(ctx: &egui::Context, name: &str, sprite: Sprite) -> Self {
+        let aspect = sprite.aspect();
+        let coverage = sprite.coverage();
+        let frames = sprite
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                let size = [img.width() as usize, img.height() as usize];
+                let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                ctx.load_texture(format!("{name}-{i}"), image, Self::ART_TEXTURE)
+            })
+            .collect();
+        Self {
+            frames,
+            delays: sprite.delays,
+            aspect,
+            coverage,
+        }
+    }
+
+    /// Runner art is usually small (often pixel art) and drawn larger than its
+    /// pixels: keep the pixels crisp when magnifying, smooth when shrinking.
+    const ART_TEXTURE: TextureOptions = TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        ..TextureOptions::LINEAR
+    };
+
+    /// The frame to show `anim` into the animation, or the first frame
+    /// when it is not animating.
+    fn frame(&self, anim: Option<Duration>) -> TextureId {
+        let i = anim.map_or(0, |t| sprite::frame_at(&self.delays, t));
+        self.frames[i].id()
+    }
+}
+
+/// Custom images for the runners; None draws the emoji.
+#[derive(Default)]
+pub struct Runners {
+    pub tortoise: Option<Art>,
+    pub hare: Option<Art>,
+}
+
+/// Size of a runner image with width over height `aspect`, fitted inside a
+/// `side` by `side` square (like an emoji glyph). Wide art such as a tortoise
+/// gets shorter rather than wider, so two runners drawn at the same `side`
+/// keep the size relation their artwork has.
+pub fn fit_size(aspect: f32, side: f32) -> Vec2 {
+    if aspect >= 1.0 {
+        vec2(side, side / aspect)
+    } else {
+        vec2(side * aspect, side)
+    }
+}
+
+/// Share of the emoji box's area that a runner image's visible pixels cover
+/// on screen; tuned so typical sprite art reads about as large as the emoji.
+const RUNNER_VISIBLE_SHARE: f32 = 0.55;
+
+/// On-screen size of a runner image so that its visible pixels cover the same
+/// area whatever its shape: `aspect` is width over height and `coverage` the
+/// visible share of the frame (see `Sprite::coverage`). A wide, solid tortoise
+/// and a tall, airy hare then look the same size. Capped at `max_h` tall and
+/// three times `side` wide.
+pub fn runner_size(aspect: f32, coverage: f32, side: f32, max_h: f32) -> Vec2 {
+    let visible = RUNNER_VISIBLE_SHARE * side * side;
+    let mut h = (visible / (coverage * aspect)).sqrt();
+    h = h.min(max_h).min(3.0 * side / aspect);
+    vec2(h * aspect, h)
+}
+
 /// What the bar needs from the platform window to offer its reset button
 /// while staying click-through everywhere else.
 pub trait Host {
@@ -221,6 +303,7 @@ pub struct App {
     /// When the current slide's countdown began, so the flash can run its
     /// three blinks and then stop.
     flash_started: Option<Instant>,
+    runners: Runners,
 }
 
 /// Number of blinks when a slide enters its final seconds.
@@ -247,6 +330,7 @@ impl App {
         gate: StartGate,
         poller: Poller,
         host: Option<Box<dyn Host>>,
+        runners: Runners,
     ) -> Self {
         Self {
             schedule,
@@ -263,6 +347,7 @@ impl App {
             last_slide: None,
             legend_until: Instant::now() + Duration::from_secs(LEGEND_SECS),
             flash_started: None,
+            runners,
         }
     }
 
@@ -440,6 +525,7 @@ impl eframe::App for App {
             show_legend,
             blink,
             reset.as_ref(),
+            &self.runners,
         );
 
         // Smooth tortoise motion; the poller also wakes us on each new snapshot.
@@ -449,6 +535,7 @@ impl eframe::App for App {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut egui::Ui,
     schedule: &Schedule,
@@ -457,6 +544,7 @@ fn draw(
     show_legend: bool,
     blink_on: bool,
     reset: Option<&ResetButton>,
+    runners: &Runners,
 ) {
     let full = ui.max_rect();
     let painter = ui.painter();
@@ -595,20 +683,46 @@ fn draw(
     let fill = Rect::from_min_max(track.min, pos2(x_at(p.tortoise), track.max.y));
     painter.rect_filled(fill, track_h / 2.0, verdict_color.gamma_multiply(0.6));
 
-    // Runners: hare above the track at the slide's planned start, tortoise below at the clock.
-    let emoji = FontId::proportional(emoji_size);
-    painter.text(
+    // Runners: hare above the track at the slide's planned start, tortoise
+    // below at the clock. Custom images animate only while the clock runs.
+    let anim = (p.phase == Phase::Running).then(|| Duration::from_secs_f64(p.elapsed));
+    // Room between the track and the bar's edge, the most a runner may take.
+    let art_h = track.top() - 2.0 - full.top() - 1.0;
+    let runner = |anchor: Pos2, align: Align2, art: Option<&Art>, emoji: &str, color| match art {
+        Some(art) => {
+            let rect = align.anchor_size(
+                anchor,
+                runner_size(art.aspect, art.coverage, emoji_size, art_h),
+            );
+            painter.image(
+                art.frame(anim),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            painter.text(
+                anchor,
+                align,
+                emoji,
+                FontId::proportional(emoji_size),
+                color,
+            );
+        }
+    };
+    runner(
         pos2(x_at(p.hare_start), track.top() - 2.0),
         Align2::CENTER_BOTTOM,
+        runners.hare.as_ref(),
         "🐇",
-        emoji.clone(),
         palette::HARE,
     );
-    painter.text(
+    runner(
         pos2(x_at(p.tortoise), track.bottom() + 2.0),
         Align2::CENTER_TOP,
+        runners.tortoise.as_ref(),
         "🐢",
-        emoji,
         palette::TORTOISE,
     );
 
@@ -625,9 +739,12 @@ fn draw(
                 *color,
             );
         }
-        None if show_legend => {
-            draw_legend(painter, pos2(full.center().x, full.bottom() - 2.0), foot)
-        }
+        None if show_legend => draw_legend(
+            painter,
+            pos2(full.center().x, full.bottom() - 2.0),
+            foot,
+            runners,
+        ),
         None => {}
     }
 }
@@ -679,27 +796,61 @@ fn draw_reset(painter: &egui::Painter, b: &ResetButton, font: FontId) {
     );
 }
 
-/// `🐢 時間  🐇 目前頁  ● 超前  ● 準時  ● 落後`, centred on `anchor`.
-fn draw_legend(painter: &egui::Painter, anchor: egui::Pos2, font: FontId) {
-    let items: [(&str, Color32); 5] = [
-        ("🐢 實際時間", palette::TORTOISE),
-        ("🐇 目前頁預定位置", palette::HARE),
-        ("● 超前", palette::AHEAD),
-        ("● 準時", palette::ONTIME),
-        ("● 落後", palette::BEHIND),
+/// `🐢 時間  🐇 目前頁  ● 超前  ● 準時  ● 落後`, centred on `anchor`. A
+/// runner with a custom image shows its first frame, text high, instead of
+/// the emoji.
+fn draw_legend(painter: &egui::Painter, anchor: egui::Pos2, font: FontId, runners: &Runners) {
+    let items: [(Option<&Art>, &str, &str, Color32); 5] = [
+        (
+            runners.tortoise.as_ref(),
+            "🐢 ",
+            "實際時間",
+            palette::TORTOISE,
+        ),
+        (
+            runners.hare.as_ref(),
+            "🐇 ",
+            "目前頁預定位置",
+            palette::HARE,
+        ),
+        (None, "● ", "超前", palette::AHEAD),
+        (None, "● ", "準時", palette::ONTIME),
+        (None, "● ", "落後", palette::BEHIND),
     ];
     let gap = font.size * 1.2;
-    let galleys: Vec<_> = items
+    let icon_gap = font.size * 0.3;
+    let laid: Vec<_> = items
         .iter()
-        .map(|(text, color)| painter.layout_no_wrap((*text).to_owned(), font.clone(), *color))
+        .map(|(art, mark, label, color)| {
+            let text = match art {
+                Some(_) => (*label).to_owned(),
+                None => format!("{mark}{label}"),
+            };
+            let icon = art.map(|a| (a.frame(None), fit_size(a.aspect, font.size)));
+            (icon, painter.layout_no_wrap(text, font.clone(), *color))
+        })
         .collect();
-    let total: f32 =
-        galleys.iter().map(|g| g.size().x).sum::<f32>() + gap * (galleys.len() as f32 - 1.0);
+    let width = |(icon, g): &(Option<(TextureId, Vec2)>, std::sync::Arc<egui::Galley>)| {
+        icon.map_or(0.0, |(_, size)| size.x + icon_gap) + g.size().x
+    };
+    let total: f32 = laid.iter().map(width).sum::<f32>() + gap * (laid.len() as f32 - 1.0);
     let mut x = anchor.x - total / 2.0;
-    for g in galleys {
-        let w = g.size().x;
+    for item in laid {
+        let w = width(&item);
+        let (icon, g) = item;
         let h = g.size().y;
-        painter.galley(pos2(x, anchor.y - h), g, Color32::WHITE);
+        if let Some((texture, size)) = icon {
+            let centre = pos2(x + size.x / 2.0, anchor.y - h / 2.0);
+            painter.image(
+                texture,
+                Rect::from_center_size(centre, size),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.galley(pos2(x + size.x + icon_gap, anchor.y - h), g, Color32::WHITE);
+        } else {
+            painter.galley(pos2(x, anchor.y - h), g, Color32::WHITE);
+        }
         x += w + gap;
     }
 }
@@ -887,6 +1038,25 @@ mod tests {
             slide_count_warning(Source::Deck, 12, 10),
             "簡報頁數已變動（原 10 頁，現 12 頁），請重開工具"
         );
+    }
+
+    #[test]
+    fn runners_of_different_shapes_cover_the_same_area() {
+        let side = 20.0;
+        let visible = |v: Vec2, coverage: f32| v.x * v.y * coverage;
+        let square = runner_size(1.0, 0.5, side, 100.0);
+        let wide = runner_size(2.0, 0.8, side, 100.0);
+        assert!((visible(square, 0.5) - visible(wide, 0.8)).abs() < 0.01);
+        assert!((wide.x / wide.y - 2.0).abs() < 1e-4);
+        // Capped by the room above or below the track.
+        assert_eq!(runner_size(1.0, 0.01, side, 25.0).y, 25.0);
+    }
+
+    #[test]
+    fn images_fit_inside_the_runner_square() {
+        assert_eq!(fit_size(1.0, 30.0), vec2(30.0, 30.0));
+        assert_eq!(fit_size(2.0, 30.0), vec2(30.0, 15.0));
+        assert_eq!(fit_size(0.5, 30.0), vec2(15.0, 30.0));
     }
 
     #[test]

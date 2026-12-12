@@ -9,6 +9,8 @@ mod keynote;
 #[cfg(target_os = "macos")]
 mod macos;
 mod notes;
+mod prefs;
+mod sprite;
 mod timer;
 mod ui;
 
@@ -21,6 +23,8 @@ use clap::Parser;
 
 use crate::config::{ResumePolicy, Schedule, StartPolicy};
 use crate::keynote::{Deck, DeckQuery, Poller};
+use crate::prefs::Prefs;
+use crate::sprite::Sprite;
 use crate::timer::{StartGate, Timer};
 
 /// A pacing bar for slide talks: a tortoise for the clock, a hare for your
@@ -73,6 +77,16 @@ struct Cli {
     #[arg(long)]
     no_buttons: bool,
 
+    /// Image for the tortoise (GIF or PNG) for this run, overriding the user
+    /// config's `[tortoise] image`.
+    #[arg(long, value_name = "PATH")]
+    tortoise: Option<PathBuf>,
+
+    /// Image for the hare (GIF or PNG) for this run, overriding the user
+    /// config's `[hare] image`.
+    #[arg(long, value_name = "PATH")]
+    hare: Option<PathBuf>,
+
     /// Print the attached displays and exit.
     #[arg(long)]
     list_screens: bool,
@@ -101,6 +115,9 @@ fn main() -> Result<()> {
         return list_screens();
     }
 
+    // Before waiting on Keynote, so a bad image stops us at once.
+    let runners = load_runners(&cli)?;
+
     let first_slide = cli.start_slide.unwrap_or(1);
     let loaded = match &cli.config {
         Some(path) => from_config(&cli, path)?,
@@ -116,6 +133,7 @@ fn main() -> Result<()> {
             &loaded.source,
             &loaded.total_from,
         );
+        runners.print();
         return Ok(());
     }
 
@@ -134,7 +152,74 @@ fn main() -> Result<()> {
         ui::fmt_clock(offset.as_secs_f64()),
     );
 
-    run(cli, schedule, offset)
+    run(cli, schedule, offset, runners)
+}
+
+/// The runner images for this run and where they came from.
+struct RunnerImages {
+    /// The user config path looked at, and whether it existed.
+    config: Option<(PathBuf, bool)>,
+    tortoise: Option<(PathBuf, Sprite)>,
+    hare: Option<(PathBuf, Sprite)>,
+}
+
+impl RunnerImages {
+    fn print(&self) {
+        match &self.config {
+            Some((path, true)) => println!("user config: {}", path.display()),
+            Some((path, false)) => {
+                println!("user config: none ({} does not exist)", path.display())
+            }
+            None => println!("user config: none (neither XDG_CONFIG_HOME nor HOME is set)"),
+        }
+        for (name, runner) in [("tortoise", &self.tortoise), ("hare", &self.hare)] {
+            match runner {
+                None => println!("{name}: emoji"),
+                Some((path, s)) => println!(
+                    "{name}: {} ({} frame{}, {}x{})",
+                    path.display(),
+                    s.frames.len(),
+                    if s.frames.len() == 1 { "" } else { "s" },
+                    s.source_size.0,
+                    s.source_size.1,
+                ),
+            }
+        }
+    }
+}
+
+/// Read the user config and decode the runner images it or the flags name.
+fn load_runners(cli: &Cli) -> Result<RunnerImages> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let path = prefs::config_path(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        home.as_deref(),
+    );
+    let prefs = match &path {
+        Some(path) => Prefs::load(path)?,
+        None => None,
+    };
+    let config = path.map(|p| (p, prefs.is_some()));
+    let prefs = prefs.unwrap_or_default();
+    let config_dir = config
+        .as_ref()
+        .and_then(|(p, _)| p.parent())
+        .unwrap_or(Path::new("."));
+    let home = home.map(PathBuf::from);
+    let runner = |name: &str, flag: &Option<PathBuf>, p: &prefs::RunnerPrefs| -> Result<_> {
+        let path = match (flag, &p.image) {
+            (Some(flag), _) => flag.clone(),
+            (None, Some(raw)) => prefs::resolve_path(raw, config_dir, home.as_deref()),
+            (None, None) => return Ok(None),
+        };
+        let sprite = Sprite::load(name, &path, p.flip)?;
+        Ok(Some((path, sprite)))
+    };
+    Ok(RunnerImages {
+        tortoise: runner("tortoise", &cli.tortoise, &prefs.tortoise)?,
+        hare: runner("hare", &cli.hare, &prefs.hare)?,
+        config,
+    })
 }
 
 /// The schedule plus what `--plan` and the startup line say about it.
@@ -316,7 +401,7 @@ fn list_screens() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
+fn run(cli: Cli, schedule: Schedule, offset: Duration, runners: RunnerImages) -> Result<()> {
     use objc2::MainThreadMarker;
 
     let mtm = MainThreadMarker::new().context("must start on the main thread")?;
@@ -379,10 +464,17 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
             macos::make_overlay(&window);
             macos::pin_to_bottom(&window, target, height);
 
+            let art = |name: &str, image: Option<(PathBuf, Sprite)>| {
+                image.map(|(_, sprite)| ui::Art::upload(&cc.egui_ctx, name, sprite))
+            };
+            let runners = ui::Runners {
+                tortoise: art("tortoise", runners.tortoise),
+                hare: art("hare", runners.hare),
+            };
             let ctx = cc.egui_ctx.clone();
             let poller = Poller::spawn(poll, move || ctx.request_repaint());
             Ok(Box::new(ui::App::new(
-                schedule, source, timer, gate, poller, host,
+                schedule, source, timer, gate, poller, host, runners,
             )))
         }),
     )
@@ -390,7 +482,7 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run(_cli: Cli, _schedule: Schedule, _offset: Duration) -> Result<()> {
+fn run(_cli: Cli, _schedule: Schedule, _offset: Duration, _runners: RunnerImages) -> Result<()> {
     bail!("this tool drives Keynote and only runs on macOS")
 }
 
