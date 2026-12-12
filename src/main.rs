@@ -5,6 +5,7 @@
 //! current slide should be. Keep the tortoise inside the hare's window.
 
 mod config;
+mod i18n;
 mod keynote;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -23,6 +24,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::config::{ResumePolicy, Schedule, StartPolicy};
+use crate::i18n::{Lang, LangSource};
 use crate::keynote::{Deck, DeckQuery, Poller};
 use crate::prefs::Prefs;
 use crate::shortcut::Shortcut;
@@ -95,6 +97,12 @@ struct Cli {
     #[arg(long, value_name = "SHORTCUT")]
     reset_key: Option<String>,
 
+    /// Language of the bar's labels: `en`, `zh-TW`, or `auto` for the
+    /// system language (the default); overrides the user config's
+    /// `[ui] language`.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+
     /// Print the attached displays and exit.
     #[arg(long)]
     list_screens: bool,
@@ -150,7 +158,7 @@ fn main() -> Result<()> {
         StartPolicy::Play => String::new(),
     };
     eprintln!(
-        "{}: {} slides, {} total ({}), on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide}), reset key {}",
+        "{}: {} slides, {} total ({}), on_resume = {:?}, start_on = {:?}{wait_note}, clock starts at {} (slide {first_slide}), reset key {}, language {} ({})",
         loaded.source,
         schedule.slide_count(),
         ui::fmt_clock(schedule.total),
@@ -159,6 +167,8 @@ fn main() -> Result<()> {
         schedule.start_on,
         ui::fmt_clock(offset.as_secs_f64()),
         shortcut::describe(setup.reset_key),
+        setup.lang.0.tag(),
+        setup.lang.1,
     );
 
     run(cli, schedule, offset, setup)
@@ -172,6 +182,7 @@ struct UserSetup {
     hare: Option<(PathBuf, Sprite)>,
     /// None when turned off.
     reset_key: Option<Shortcut>,
+    lang: (Lang, LangSource),
 }
 
 impl UserSetup {
@@ -197,6 +208,7 @@ impl UserSetup {
             }
         }
         println!("reset key: {}", shortcut::describe(self.reset_key));
+        println!("language: {} ({})", self.lang.0.tag(), self.lang.1);
     }
 }
 
@@ -219,6 +231,41 @@ fn resolve_reset_key(
         }),
         (None, None) => Ok(Shortcut::parse(shortcut::DEFAULT_RESET).expect("valid default")),
     }
+}
+
+/// The interface language from `--lang`, else the user config, else the
+/// system's preferred language `system`, else English. A bad value is an
+/// error naming where it came from.
+fn resolve_language(
+    flag: Option<&str>,
+    config: Option<&str>,
+    path: &Path,
+    system: Option<&str>,
+) -> Result<(Lang, LangSource)> {
+    let flag = flag
+        .map(|raw| i18n::parse_choice(raw).map_err(|e| anyhow::anyhow!("--lang {raw:?}: {e}")))
+        .transpose()?;
+    let config = config
+        .map(|raw| {
+            i18n::parse_choice(raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "user config {}: [ui] language = {raw:?}: {e}",
+                    path.display()
+                )
+            })
+        })
+        .transpose()?;
+    Ok(i18n::resolve(flag, config, system))
+}
+
+#[cfg(target_os = "macos")]
+fn system_language() -> Option<String> {
+    macos::preferred_language()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_language() -> Option<String> {
+    None
 }
 
 /// Read the user config and decode the runner images and reset key it or
@@ -244,6 +291,12 @@ fn load_user_setup(cli: &Cli) -> Result<UserSetup> {
         prefs.keys.reset.as_deref(),
         config.as_ref().map_or(Path::new(""), |(p, _)| p),
     )?;
+    let lang = resolve_language(
+        cli.lang.as_deref(),
+        prefs.ui.language.as_deref(),
+        config.as_ref().map_or(Path::new(""), |(p, _)| p),
+        system_language().as_deref(),
+    )?;
     let home = home.map(PathBuf::from);
     let runner = |name: &str, flag: &Option<PathBuf>, p: &prefs::RunnerPrefs| -> Result<_> {
         let path = match (flag, &p.image) {
@@ -258,6 +311,7 @@ fn load_user_setup(cli: &Cli) -> Result<UserSetup> {
         tortoise: runner("tortoise", &cli.tortoise, &prefs.tortoise)?,
         hare: runner("hare", &cli.hare, &prefs.hare)?,
         reset_key,
+        lang,
         config,
     })
 }
@@ -521,8 +575,9 @@ fn run(cli: Cli, schedule: Schedule, offset: Duration, setup: UserSetup) -> Resu
             });
             let ctx = cc.egui_ctx.clone();
             let poller = Poller::spawn(poll, move || ctx.request_repaint());
+            let text = setup.lang.0.strings();
             Ok(Box::new(
-                ui::App::new(schedule, source, timer, gate, poller, host, runners)
+                ui::App::new(schedule, source, timer, gate, poller, host, runners, text)
                     .with_reset_key(reset_key),
             ))
         }),
@@ -591,6 +646,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("--reset-key \"r\""), "{err}");
+    }
+
+    #[test]
+    fn language_flag_beats_config_beats_system() {
+        let path = Path::new("/home/me/.config/tortoise-and-hare/config.toml");
+        let lang = |flag, config, system| resolve_language(flag, config, path, system).unwrap();
+        assert_eq!(
+            lang(None, None, Some("zh-Hant-TW")),
+            (Lang::ZhTw, LangSource::System)
+        );
+        assert_eq!(
+            lang(None, Some("zh_tw"), Some("en-US")),
+            (Lang::ZhTw, LangSource::Config)
+        );
+        assert_eq!(
+            lang(Some("en"), Some("zh-TW"), Some("zh-TW")),
+            (Lang::En, LangSource::Flag)
+        );
+        assert_eq!(
+            lang(Some("auto"), Some("zh-TW"), Some("en-GB")),
+            (Lang::En, LangSource::System)
+        );
+        assert_eq!(lang(None, None, None), (Lang::En, LangSource::Default));
+    }
+
+    #[test]
+    fn bad_language_names_its_source() {
+        let path = Path::new("/home/me/.config/tortoise-and-hare/config.toml");
+        let err = resolve_language(None, Some("fr"), path, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("[ui] language = \"fr\""), "{err}");
+        let err = resolve_language(Some("zh-CN"), None, path, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--lang \"zh-CN\""), "{err}");
     }
 
     #[test]

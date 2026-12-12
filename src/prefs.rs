@@ -1,6 +1,6 @@
 //! User config: personal settings that apply to every talk, as opposed to
-//! the per-talk schedule in `config.rs`. Today it only picks custom images
-//! for the two runners.
+//! the per-talk schedule in `config.rs`: custom images for the two runners,
+//! the reset key and the interface language.
 //!
 //! Read from `$XDG_CONFIG_HOME/tortoise-and-hare/config.toml`, or
 //! `~/.config/tortoise-and-hare/config.toml` when that variable is unset or
@@ -22,6 +22,18 @@ pub struct Prefs {
     pub hare: RunnerPrefs,
     #[serde(default)]
     pub keys: KeyPrefs,
+    #[serde(default)]
+    pub ui: UiPrefs,
+}
+
+/// The `[ui]` section.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPrefs {
+    /// The interface language as written, like `en`, `zh-TW` or `auto`.
+    /// Parsed by `i18n::parse_choice`.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// The `[keys]` section.
@@ -146,6 +158,17 @@ mod tests {
         assert_eq!(Prefs::from_toml("[keys]").unwrap().keys.reset, None);
         assert_eq!(Prefs::from_toml("").unwrap().keys, KeyPrefs::default());
         assert!(Prefs::from_toml("[keys]\nreset = 1").is_err());
+    }
+
+    #[test]
+    fn ui_section_keeps_the_language_text() {
+        let p = Prefs::from_toml("[ui]\nlanguage = \"zh-TW\"").unwrap();
+        assert_eq!(p.ui.language.as_deref(), Some("zh-TW"));
+        assert_eq!(Prefs::from_toml("[ui]").unwrap().ui.language, None);
+        assert_eq!(Prefs::from_toml("").unwrap().ui, UiPrefs::default());
+        assert!(Prefs::from_toml("[ui]\nlang = \"en\"").is_err());
+        assert!(Prefs::from_toml("[ui]\ntheme = \"dark\"").is_err());
+        assert!(Prefs::from_toml("[ui]\nlanguage = 1").is_err());
     }
 
     #[test]

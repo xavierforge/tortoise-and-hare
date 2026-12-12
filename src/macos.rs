@@ -3,7 +3,7 @@
 //! click-through, hide it from the Dock, and pin it to a screen's bottom edge.
 //! Also turns the window into a panel that never takes focus, and reports the
 //! cursor so the bar can accept clicks only over its button, and registers
-//! the global reset key.
+//! the global reset key, and reads the system's preferred language.
 
 use std::sync::mpsc::{self, Receiver};
 
@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSPanel, NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSLocale, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::shortcut::Shortcut;
@@ -45,6 +45,13 @@ pub fn screens(mtm: MainThreadMarker) -> Vec<ScreenFrame> {
             }
         })
         .collect()
+}
+
+/// The user's first preferred language, like `zh-Hant-TW` or `en-US`.
+pub fn preferred_language() -> Option<String> {
+    NSLocale::preferredLanguages()
+        .firstObject()
+        .map(|tag| tag.to_string())
 }
 
 /// Resolve the `NSWindow` behind any raw-window-handle provider.

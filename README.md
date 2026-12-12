@@ -30,6 +30,7 @@ or behind.
 - **Reset by button or key**, with a second press to confirm, for when the
   clock started by accident.
 - **Your own runners**: swap the emoji for any GIF or PNG.
+- **English or Traditional Chinese labels**, following your system language.
 
 ## Requirements
 
@@ -39,8 +40,6 @@ or behind.
   [rustup](https://rustup.rs).
 - **Automation permission.** The first time you run it, macOS asks to allow the
   program to control Keynote. Approve it, or the bar shows an error.
-- **Labels are in Traditional Chinese** for now (for example "翻頁後開始計時"
-  and "重設"). [Reading the bar](#reading-the-bar) translates them.
 
 ## Install
 
@@ -59,7 +58,7 @@ Optionally, put `[talk 20m]` in the presenter notes of any slide (or pass
 1. **Open the deck in Keynote and run `tortoise-and-hare`**, in either order.
    Add `--screen 1` to put the bar on the external display.
 2. **Enter play mode and wait on the cover slide.** The clock is held: the bar
-   says "翻頁後開始計時" (advance to start the clock).
+   says "Advance a slide to start".
 3. **Advance to the next slide when you start talking.** The clock starts.
 
 If you speak over your cover slide, duplicate it: the first copy is the slide
@@ -71,18 +70,23 @@ for one on the terminal.
 
 ## Reading the bar
 
+The labels below are the English ones. The bar also speaks Traditional
+Chinese (the demo GIF above shows it) and picks one from your system language;
+[User config](#user-config) explains how to choose.
+
 | Element | Meaning |
 | --- | --- |
 | 🐢 below the track | The clock: real elapsed time |
 | 🐇 above the track | Planned start of the slide Keynote is showing |
 | Light blue band | That slide's planned time window |
-| Green, "超前" | Ahead: the clock has not reached this slide's start yet |
-| Blue, "本頁剩 Ns" | On time: N seconds left on this slide |
-| Amber, "換頁倒數 Ns" | On time, last 10 seconds of this slide (the bar flashes three times) |
-| Red, "落後" | Behind: the clock is past this slide's planned end |
-| "翻頁後開始計時" | Waiting on the cover: advance to start the clock |
-| "重設" / "確定重設？" | Reset button / click again to confirm |
-| "再按一次 ⌃⌥R 重設" | Reset armed: press the key again to confirm |
+| Green, "Ahead +Ns" | Ahead: the clock has not reached this slide's start yet |
+| Blue, "Ns left" | On time: N seconds left on this slide |
+| Amber, "Next slide in Ns" | On time, last 10 seconds of this slide (the bar flashes three times) |
+| Red, "Behind -Ns" | Behind: the clock is past this slide's planned end |
+| "Slide 2 / 6" | The slide Keynote is showing, of the schedule's slides |
+| "Advance a slide to start" | Waiting on the cover: advance to start the clock |
+| "Reset" / "Reset?" | Reset button / click again to confirm |
+| "Press ⌃⌥R again to reset" | Reset armed: press the key again to confirm |
 | Yellow line at the bottom | A warning, for example the slide count changed |
 | Grey | Idle, waiting, or Keynote not available |
 
@@ -113,8 +117,8 @@ How the time is shared out:
 ### Check the plan before the talk
 
 `tortoise-and-hare --plan` prints every slide's planned start and time, and
-where each came from (`tag`, `shared`, `skipped`, `waiting`), plus the runners
-and reset key in use, then exits without opening the bar.
+where each came from (`tag`, `shared`, `skipped`, `waiting`), plus the runners,
+reset key and language in use, then exits without opening the bar.
 
 ### Schedule file instead of notes
 
@@ -145,8 +149,8 @@ slides = [30, 90, 120, 120, 180]   # seconds per slide, in order
 
 ### Reset
 
-Once the clock has started, a "重設" button sits left of the track. Click it,
-and it turns into "確定重設？" for 3 seconds; click again in that time to reset.
+Once the clock has started, a "Reset" button sits left of the track. Click it,
+and it turns into "Reset?" for 3 seconds; click again in that time to reset.
 The clock goes back to its start and waits for your next slide change.
 
 During a slideshow the mouse pointer is hidden, so the same reset is on a
@@ -177,6 +181,9 @@ image = "~/Pictures/hare.png"
 
 [keys]
 reset = "ctrl+alt+r"     # "none" turns the shortcut off
+
+[ui]
+language = "auto"        # "en", "zh-TW", or "auto" for the system language
 ```
 
 **Runners.** An image replaces that runner's emoji, in the bar and in the
@@ -188,6 +195,13 @@ art stays crisp. A 64x64 image with a transparent background is plenty.
 **Reset shortcut.** Modifiers and one letter or digit, joined by `+`: `ctrl`,
 `alt` (or `option`), `shift`, `cmd`, plus at least one of ctrl, alt or cmd.
 Avoid plain R: Keynote's presenter display uses it to reset its own timer.
+
+**Language.** The bar's labels come in English and Traditional Chinese. By
+default (`"auto"`) the bar follows the first language in your macOS language
+settings: Traditional Chinese (Taiwan, Hong Kong, Macau) gets Chinese labels,
+anything else gets English. `zh-tw`, `zh_TW` and `zh-Hant` also mean
+Traditional Chinese. `--lang` picks one for a single run. Terminal output is
+always in English.
 
 A missing image, an unsupported file, or a typo in this file stops the bar at
 startup with a message, so you find out before the talk, not on stage.
@@ -214,9 +228,10 @@ tortoise-and-hare --config slides.toml   # schedule from a file
 | `--on-resume continue\|reset` | What the clock does after you leave and re-enter the slideshow (default `continue`) |
 | `--start-slide <N>` | Start the clock at slide N's planned start, for rehearsing |
 | `--reset-key <shortcut>` | Reset shortcut for this run, like `ctrl+alt+r`; `none` turns it off |
+| `--lang en\|zh-TW\|auto` | Language of the bar's labels for this run (default: the system language) |
 | `--no-buttons` | No reset button; the whole bar is click-through |
 | `--tortoise <file>`, `--hare <file>` | Runner image for this run |
-| `--plan` | Print the schedule, runners and reset key, then exit |
+| `--plan` | Print the schedule, runners, reset key and language, then exit |
 | `--check` | Ask Keynote for its state once, print it and exit |
 | `--poll-ms <ms>` | How often to ask Keynote for its state (default 500) |
 

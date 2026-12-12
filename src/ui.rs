@@ -14,6 +14,7 @@ use egui::{
 };
 
 use crate::config::Schedule;
+use crate::i18n::Strings;
 use crate::keynote::{KeynoteStatus, Poller, Snapshot};
 use crate::sprite::{self, Sprite};
 use crate::timer::{Phase, StartGate, Timer};
@@ -129,10 +130,10 @@ pub enum Source {
 }
 
 /// The warning shown when Keynote's slide count differs from the schedule's.
-pub fn slide_count_warning(source: Source, keynote: usize, schedule: usize) -> String {
+pub fn slide_count_warning(t: &Strings, source: Source, keynote: usize, schedule: usize) -> String {
     match source {
-        Source::Config => format!("注意: Keynote 有 {keynote} 頁，設定檔有 {schedule} 頁"),
-        Source::Deck => format!("簡報頁數已變動（原 {schedule} 頁，現 {keynote} 頁），請重開工具"),
+        Source::Config => (t.count_config)(keynote, schedule),
+        Source::Deck => (t.count_deck)(keynote, schedule),
     }
 }
 
@@ -339,6 +340,8 @@ pub struct App {
     /// three blinks and then stop.
     flash_started: Option<Instant>,
     runners: Runners,
+    /// The interface language's strings.
+    text: &'static Strings,
 }
 
 /// Number of blinks when a slide enters its final seconds.
@@ -358,6 +361,7 @@ pub fn blink_on(since: Duration) -> bool {
 const LEGEND_SECS: u64 = 5;
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         schedule: Schedule,
         source: Source,
@@ -366,6 +370,7 @@ impl App {
         poller: Poller,
         host: Option<Box<dyn Host>>,
         runners: Runners,
+        text: &'static Strings,
     ) -> Self {
         Self {
             schedule,
@@ -384,6 +389,7 @@ impl App {
             legend_until: Instant::now() + Duration::from_secs(LEGEND_SECS),
             flash_started: None,
             runners,
+            text,
         }
     }
 
@@ -507,28 +513,25 @@ impl App {
     /// then the reset key hint while a reset is armed, then the waiting note.
     fn status_line(&self, now: Instant) -> Option<(String, Color32)> {
         let snap = self.last_snapshot.as_ref()?;
+        let t = self.text;
         let hint = match &self.reset_key {
-            Some(key) if self.reset_confirm.armed(now) => {
-                Some(format!("再按一次 {} 重設", key.label))
-            }
+            Some(key) if self.reset_confirm.armed(now) => Some((t.reset_hint)(&key.label)),
             _ => None,
         };
         match &snap.status {
-            Err(e) => Some((format!("Keynote 查詢失敗: {e}"), palette::BEHIND)),
-            Ok(KeynoteStatus::NotRunning) => Some(("Keynote 未啟動".into(), palette::MUTED)),
-            Ok(KeynoteStatus::NoDocument) => {
-                Some(("Keynote 沒有開啟的文件".into(), palette::MUTED))
-            }
+            Err(e) => Some(((t.query_error)(e), palette::BEHIND)),
+            Ok(KeynoteStatus::NotRunning) => Some((t.not_running.into(), palette::MUTED)),
+            Ok(KeynoteStatus::NoDocument) => Some((t.no_document.into(), palette::MUTED)),
             Ok(KeynoteStatus::Document { slide_count, .. })
                 if *slide_count != self.schedule.slide_count() =>
             {
                 Some((
-                    slide_count_warning(self.source, *slide_count, self.schedule.slide_count()),
+                    slide_count_warning(t, self.source, *slide_count, self.schedule.slide_count()),
                     palette::WARN,
                 ))
             }
             Ok(_) if hint.is_some() => hint.map(|text| (text, palette::WARN)),
-            Ok(_) if self.gate.waiting() => Some(("翻頁後開始計時".into(), palette::MUTED)),
+            Ok(_) if self.gate.waiting() => Some((t.waiting.into(), palette::MUTED)),
             Ok(_) => None,
         }
     }
@@ -592,6 +595,7 @@ impl eframe::App for App {
             blink,
             reset.as_ref(),
             &self.runners,
+            self.text,
         );
 
         // Smooth tortoise motion; the poller also wakes us on each new snapshot.
@@ -605,15 +609,15 @@ impl eframe::App for App {
 /// The large status text on the right and its colour, or None before the
 /// clock has started (idle, waiting on the cover, or just reset): with no
 /// time on the clock there is nothing to be ahead of or behind yet.
-pub fn verdict_label(p: &Pacing) -> Option<(String, Color32)> {
+pub fn verdict_label(p: &Pacing, t: &Strings) -> Option<(String, Color32)> {
     if p.phase == Phase::Idle {
         return None;
     }
     let (text, color) = match (p.verdict, p.countdown) {
-        (_, Some(left)) => (format!("換頁倒數 {}", fmt_span(left.ceil())), palette::WARN),
-        (Verdict::Ahead(s), _) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
-        (Verdict::OnTime(s), _) => (format!("本頁剩 {}", fmt_span(s)), palette::ONTIME),
-        (Verdict::Behind(s), _) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
+        (_, Some(left)) => ((t.countdown)(&fmt_span(left.ceil())), palette::WARN),
+        (Verdict::Ahead(s), _) => ((t.ahead)(&fmt_signed(s)), palette::AHEAD),
+        (Verdict::OnTime(s), _) => ((t.on_time)(&fmt_span(s)), palette::ONTIME),
+        (Verdict::Behind(s), _) => ((t.behind)(&fmt_signed(-s)), palette::BEHIND),
     };
     Some((text, color))
 }
@@ -628,6 +632,7 @@ fn draw(
     blink_on: bool,
     reset: Option<&ResetButton>,
     runners: &Runners,
+    t: &Strings,
 ) {
     let full = ui.max_rect();
     let painter = ui.painter();
@@ -638,7 +643,7 @@ fn draw(
 
     let h = full.height();
     let margin = margin(h);
-    let font_big = FontId::proportional((h * 0.34).clamp(14.0, 40.0));
+    let font_big = FontId::proportional(big_size(h));
     let font_small = FontId::proportional(small_size(h));
     let emoji_size = (h * 0.30).clamp(14.0, 36.0);
 
@@ -647,13 +652,13 @@ fn draw(
     let (phase_label, phase_color) = match p.phase {
         Phase::Idle => (
             match &schedule.title {
-                Some(t) => format!("待命 · {t}"),
-                None => "待命".to_owned(),
+                Some(title) => (t.idle_titled)(title),
+                None => t.idle.to_owned(),
             },
             palette::MUTED,
         ),
-        Phase::Running => ("播放中".to_owned(), palette::ONTIME),
-        Phase::Paused => ("暫停".to_owned(), palette::WARN),
+        Phase::Running => (t.playing.to_owned(), palette::ONTIME),
+        Phase::Paused => (t.paused.to_owned(), palette::WARN),
     };
     painter.text(
         pos2(full.left() + margin, full.center().y - h * 0.08),
@@ -671,13 +676,13 @@ fn draw(
     );
 
     // Right block: slide number and verdict.
-    let right_w = (h * 3.2).clamp(150.0, 320.0);
+    let right_w = right_width(h, t);
     let slide_text = match p.keynote_slide {
-        Some(n) if p.slide_clamped => format!("第 {n} 頁 (設定只到 {})", schedule.slide_count()),
-        Some(n) => format!("第 {n} / {} 頁", schedule.slide_count()),
-        None => format!("— / {} 頁", schedule.slide_count()),
+        Some(n) if p.slide_clamped => (t.slide_clamped)(n, schedule.slide_count()),
+        Some(n) => (t.slide)(n, schedule.slide_count()),
+        None => (t.slide_unknown)(schedule.slide_count()),
     };
-    if let Some((verdict_text, verdict_color)) = verdict_label(p) {
+    if let Some((verdict_text, verdict_color)) = verdict_label(p, t) {
         let verdict_text_color = if blink_on {
             palette::TEXT
         } else {
@@ -688,7 +693,7 @@ fn draw(
             Align2::RIGHT_BOTTOM,
             verdict_text,
             if p.countdown.is_some() {
-                FontId::proportional(font_big.size * 1.15)
+                FontId::proportional(font_big.size * COUNTDOWN_SCALE)
             } else {
                 font_big
             },
@@ -708,7 +713,7 @@ fn draw(
     if let Some(b) = reset
         && b.visible
     {
-        draw_reset(painter, b, font_small.clone());
+        draw_reset(painter, b, font_small.clone(), t);
     }
 
     // Track in the middle.
@@ -760,7 +765,7 @@ fn draw(
 
     // Elapsed fill.
     let fill = Rect::from_min_max(track.min, pos2(x_at(p.tortoise), track.max.y));
-    let fill_color = verdict_label(p).map_or(palette::MUTED, |(_, c)| c);
+    let fill_color = verdict_label(p, t).map_or(palette::MUTED, |(_, c)| c);
     painter.rect_filled(fill, track_h / 2.0, fill_color.gamma_multiply(0.6));
 
     // Runners: hare above the track at the slide's planned start, tortoise
@@ -824,6 +829,7 @@ fn draw(
             pos2(full.center().x, full.bottom() - 2.0),
             foot,
             runners,
+            t,
         ),
         None => {}
     }
@@ -837,8 +843,20 @@ fn left_width(h: f32) -> f32 {
     (h * 2.6).clamp(120.0, 260.0)
 }
 
+fn big_size(h: f32) -> f32 {
+    (h * 0.34).clamp(14.0, 40.0)
+}
+
+/// The countdown is drawn this much larger than the other verdicts.
+const COUNTDOWN_SCALE: f32 = 1.15;
+
 fn small_size(h: f32) -> f32 {
     (h * 0.22).clamp(11.0, 24.0)
+}
+
+/// Width kept for the right block (verdict and slide counter).
+fn right_width(h: f32, t: &Strings) -> f32 {
+    (h * t.right_block).clamp(150.0, 100.0 * t.right_block)
 }
 
 /// Where the reset button sits on a bar filling `full`: right of the clock
@@ -852,12 +870,12 @@ pub fn button_rect(full: Rect) -> Rect {
     Rect::from_min_size(pos2(left, full.center().y - size.y / 2.0), size)
 }
 
-fn draw_reset(painter: &egui::Painter, b: &ResetButton, font: FontId) {
+fn draw_reset(painter: &egui::Painter, b: &ResetButton, font: FontId, t: &Strings) {
     let (label, fill) = match (b.armed, b.hovered) {
-        (true, true) => ("確定重設？", palette::CONFIRM_HOVER),
-        (true, false) => ("確定重設？", palette::CONFIRM),
-        (false, true) => ("重設", palette::BUTTON_HOVER),
-        (false, false) => ("重設", palette::BUTTON),
+        (true, true) => (t.reset_confirm, palette::CONFIRM_HOVER),
+        (true, false) => (t.reset_confirm, palette::CONFIRM),
+        (false, true) => (t.reset, palette::BUTTON_HOVER),
+        (false, false) => (t.reset, palette::BUTTON),
     };
     let radius = b.rect.height() * 0.3;
     painter.rect_filled(b.rect, radius, fill);
@@ -876,26 +894,27 @@ fn draw_reset(painter: &egui::Painter, b: &ResetButton, font: FontId) {
     );
 }
 
-/// `🐢 時間  🐇 目前頁  ● 超前  ● 準時  ● 落後`, centred on `anchor`. A
-/// runner with a custom image shows its first frame, text high, instead of
-/// the emoji.
-fn draw_legend(painter: &egui::Painter, anchor: egui::Pos2, font: FontId, runners: &Runners) {
+/// `🐢 Elapsed  🐇 Slide's planned start  ● Ahead  ● On time  ● Behind`,
+/// centred on `anchor`. A runner with a custom image shows its first frame,
+/// text high, instead of the emoji.
+fn draw_legend(
+    painter: &egui::Painter,
+    anchor: egui::Pos2,
+    font: FontId,
+    runners: &Runners,
+    t: &Strings,
+) {
     let items: [(Option<&Art>, &str, &str, Color32); 5] = [
         (
             runners.tortoise.as_ref(),
             "🐢 ",
-            "實際時間",
+            t.legend_elapsed,
             palette::TORTOISE,
         ),
-        (
-            runners.hare.as_ref(),
-            "🐇 ",
-            "目前頁預定位置",
-            palette::HARE,
-        ),
-        (None, "● ", "超前", palette::AHEAD),
-        (None, "● ", "準時", palette::ONTIME),
-        (None, "● ", "落後", palette::BEHIND),
+        (runners.hare.as_ref(), "🐇 ", t.legend_hare, palette::HARE),
+        (None, "● ", t.legend_ahead, palette::AHEAD),
+        (None, "● ", t.legend_on_time, palette::ONTIME),
+        (None, "● ", t.legend_behind, palette::BEHIND),
     ];
     let gap = font.size * 1.2;
     let icon_gap = font.size * 0.3;
@@ -939,6 +958,7 @@ fn draw_legend(painter: &egui::Painter, anchor: egui::Pos2, font: FontId, runner
 mod tests {
     use super::*;
     use crate::config::ResumePolicy;
+    use crate::i18n::{EN, ZH_TW};
 
     fn sched() -> Schedule {
         Schedule::from_durations(vec![30.0, 90.0, 120.0], None, ResumePolicy::Continue).unwrap()
@@ -968,18 +988,19 @@ mod tests {
         let now = Instant::now();
         // Idle on slide 3: the hare is ahead of the tortoise, but no verdict.
         let idle = Pacing::compute(&s, &Timer::new(ResumePolicy::Continue), Some(3), now);
-        assert_eq!(verdict_label(&idle), None);
+        assert_eq!(verdict_label(&idle, &ZH_TW), None);
         // After a reset the clock is idle again.
         let (mut timer, now) = running_for(10);
         timer.reset();
         assert_eq!(
-            verdict_label(&Pacing::compute(&s, &timer, Some(3), now)),
+            verdict_label(&Pacing::compute(&s, &timer, Some(3), now), &ZH_TW),
             None
         );
         // Running shows it.
         let (timer, now) = running_for(10);
         let running = Pacing::compute(&s, &timer, Some(3), now);
-        assert_eq!(verdict_label(&running).unwrap().0, "超前 +1:50");
+        assert_eq!(verdict_label(&running, &ZH_TW).unwrap().0, "超前 +1:50");
+        assert_eq!(verdict_label(&running, &EN).unwrap().0, "Ahead +1:50");
     }
 
     #[test]
@@ -1198,12 +1219,20 @@ mod tests {
     #[test]
     fn slide_count_warning_names_the_source() {
         assert_eq!(
-            slide_count_warning(Source::Config, 12, 10),
+            slide_count_warning(&ZH_TW, Source::Config, 12, 10),
             "注意: Keynote 有 12 頁，設定檔有 10 頁"
         );
         assert_eq!(
-            slide_count_warning(Source::Deck, 12, 10),
+            slide_count_warning(&ZH_TW, Source::Deck, 12, 10),
             "簡報頁數已變動（原 10 頁，現 12 頁），請重開工具"
+        );
+        assert_eq!(
+            slide_count_warning(&EN, Source::Config, 12, 10),
+            "Keynote has 12 slides, schedule has 10"
+        );
+        assert_eq!(
+            slide_count_warning(&EN, Source::Deck, 12, 10),
+            "Deck changed (was 10, now 12 slides): restart the bar"
         );
     }
 
@@ -1246,24 +1275,91 @@ mod tests {
 mod font_tests {
     use std::sync::Arc;
 
-    /// The bar is labelled in Traditional Chinese and uses two emoji; egui's
-    /// bundled fonts have neither, so the system font fallback must supply them.
+    /// The bar can be labelled in Traditional Chinese and uses two emoji;
+    /// egui's bundled fonts have neither, so the system font fallback must
+    /// supply them. Every string in the zh-TW table is checked.
     #[test]
     fn system_fallback_covers_cjk_and_runners() {
         let ctx = egui::Context::default();
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        let text = "待命播放中暫停超前準時落後本頁剩第頁設定只到注意有頁檔實際時間目前預定位置翻後開始計重設確定？，簡報數已變動原現請工具（）再按一次⌃⌥⇧⌘R🐢🐇●";
+        let text = crate::i18n::ZH_TW.samples().concat() + "⌃⌥⇧⌘R🐢🐇●";
         let font = egui::FontId::proportional(20.0);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.fonts_mut(|f| {
-                let _ = f.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE);
+                let _ = f.layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE);
             });
         });
         out.textures_delta.clear();
         let missing: Vec<char> =
             ctx.fonts_mut(|f| text.chars().filter(|c| !f.has_glyph(&font, *c)).collect());
         assert!(missing.is_empty(), "no font for {missing:?}");
+    }
+
+    /// The longest labels of each language fit their slots, measured with
+    /// the fonts the bar draws with, from a short bar to a tall one.
+    #[test]
+    fn labels_fit_their_slots() {
+        use super::*;
+        use crate::i18n::{EN, ZH_TW};
+
+        let ctx = egui::Context::default();
+        ctx.add_font_provider(Arc::new(
+            egui_system_font_provider::SystemFontProvider::new(),
+        ));
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let width = |text: String, size: f32| {
+            let font = FontId::proportional(size);
+            ctx.fonts_mut(|f| f.layout_no_wrap(text, font, Color32::WHITE).size().x)
+        };
+        for t in [&EN, &ZH_TW] {
+            for h in [40.0, 72.0, 120.0] {
+                let right = right_width(h, t);
+                let big = big_size(h);
+                let small = small_size(h);
+                for (text, size) in [
+                    ((t.countdown)("10s"), big * COUNTDOWN_SCALE),
+                    ((t.behind)("-12:34"), big),
+                    ((t.ahead)("+12:34"), big),
+                    ((t.slide_clamped)(88, 60), small),
+                    ((t.slide)(88, 88), small),
+                ] {
+                    let w = width(text.clone(), size);
+                    assert!(
+                        w <= right,
+                        "{text:?} is {w} wide at h = {h}, right block {right}"
+                    );
+                }
+                let button = button_rect(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, h)));
+                for label in [t.reset, t.reset_confirm] {
+                    let w = width(label.to_owned(), small);
+                    assert!(w <= button.width() * 0.9, "{label:?} at h = {h}");
+                }
+            }
+            // The legend, centred on a 1280 pt wide bar of the default
+            // height, stays clear of the reset button and the right block.
+            let h = 72.0;
+            let foot = small_size(h) * 0.8;
+            let legend: f32 = [
+                format!("🐢 {}", t.legend_elapsed),
+                format!("🐇 {}", t.legend_hare),
+                format!("● {}", t.legend_ahead),
+                format!("● {}", t.legend_on_time),
+                format!("● {}", t.legend_behind),
+            ]
+            .into_iter()
+            .map(|s| width(s, foot))
+            .sum::<f32>()
+                + foot * 1.2 * 4.0;
+            let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, h));
+            let free_left = button_rect(full).right();
+            let free_right = full.right() - margin(h) - right_width(h, t);
+            assert!(
+                640.0 - legend / 2.0 > free_left && 640.0 + legend / 2.0 < free_right,
+                "legend {legend} wide"
+            );
+        }
     }
 }
