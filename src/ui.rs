@@ -535,6 +535,22 @@ impl eframe::App for App {
     }
 }
 
+/// The large status text on the right and its colour, or None before the
+/// clock has started (idle, waiting on the cover, or just reset): with no
+/// time on the clock there is nothing to be ahead of or behind yet.
+pub fn verdict_label(p: &Pacing) -> Option<(String, Color32)> {
+    if p.phase == Phase::Idle {
+        return None;
+    }
+    let (text, color) = match (p.verdict, p.countdown) {
+        (_, Some(left)) => (format!("換頁倒數 {}", fmt_span(left.ceil())), palette::WARN),
+        (Verdict::Ahead(s), _) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
+        (Verdict::OnTime(s), _) => (format!("本頁剩 {}", fmt_span(s)), palette::ONTIME),
+        (Verdict::Behind(s), _) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
+    };
+    Some((text, color))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut egui::Ui,
@@ -594,28 +610,24 @@ fn draw(
         Some(n) => format!("第 {n} / {} 頁", schedule.slide_count()),
         None => format!("— / {} 頁", schedule.slide_count()),
     };
-    let (verdict_text, verdict_color) = match (p.verdict, p.countdown) {
-        (_, Some(left)) => (format!("換頁倒數 {}", fmt_span(left.ceil())), palette::WARN),
-        (Verdict::Ahead(s), _) => (format!("超前 {}", fmt_signed(s)), palette::AHEAD),
-        (Verdict::OnTime(s), _) => (format!("本頁剩 {}", fmt_span(s)), palette::ONTIME),
-        (Verdict::Behind(s), _) => (format!("落後 {}", fmt_signed(-s)), palette::BEHIND),
-    };
-    let verdict_text_color = match (p.phase, blink_on) {
-        (Phase::Idle, _) => palette::MUTED,
-        (_, true) => palette::TEXT,
-        _ => verdict_color,
-    };
-    painter.text(
-        pos2(full.right() - margin, full.center().y - h * 0.08),
-        Align2::RIGHT_BOTTOM,
-        verdict_text,
-        if p.countdown.is_some() {
-            FontId::proportional(font_big.size * 1.15)
+    if let Some((verdict_text, verdict_color)) = verdict_label(p) {
+        let verdict_text_color = if blink_on {
+            palette::TEXT
         } else {
-            font_big
-        },
-        verdict_text_color,
-    );
+            verdict_color
+        };
+        painter.text(
+            pos2(full.right() - margin, full.center().y - h * 0.08),
+            Align2::RIGHT_BOTTOM,
+            verdict_text,
+            if p.countdown.is_some() {
+                FontId::proportional(font_big.size * 1.15)
+            } else {
+                font_big
+            },
+            verdict_text_color,
+        );
+    }
     painter.text(
         pos2(full.right() - margin, full.center().y + h * 0.08),
         Align2::RIGHT_TOP,
@@ -681,7 +693,8 @@ fn draw(
 
     // Elapsed fill.
     let fill = Rect::from_min_max(track.min, pos2(x_at(p.tortoise), track.max.y));
-    painter.rect_filled(fill, track_h / 2.0, verdict_color.gamma_multiply(0.6));
+    let fill_color = verdict_label(p).map_or(palette::MUTED, |(_, c)| c);
+    painter.rect_filled(fill, track_h / 2.0, fill_color.gamma_multiply(0.6));
 
     // Runners: hare above the track at the slide's planned start, tortoise
     // below at the clock. Custom images animate only while the clock runs.
@@ -880,6 +893,26 @@ mod tests {
         assert_eq!(p.tortoise, 0.0);
         assert_eq!(p.hare_start, 0.0);
         assert_eq!(p.verdict, Verdict::OnTime(30.0));
+    }
+
+    #[test]
+    fn no_verdict_before_the_clock_starts() {
+        let s = sched();
+        let now = Instant::now();
+        // Idle on slide 3: the hare is ahead of the tortoise, but no verdict.
+        let idle = Pacing::compute(&s, &Timer::new(ResumePolicy::Continue), Some(3), now);
+        assert_eq!(verdict_label(&idle), None);
+        // After a reset the clock is idle again.
+        let (mut timer, now) = running_for(10);
+        timer.reset();
+        assert_eq!(
+            verdict_label(&Pacing::compute(&s, &timer, Some(3), now)),
+            None
+        );
+        // Running shows it.
+        let (timer, now) = running_for(10);
+        let running = Pacing::compute(&s, &timer, Some(3), now);
+        assert_eq!(verdict_label(&running).unwrap().0, "超前 +1:50");
     }
 
     #[test]
